@@ -1,5 +1,7 @@
+import os
+import re
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import yaml
 from pydantic import (
@@ -241,30 +243,50 @@ class CNNExperimentConfig(_ExperimentConfig):
     model: CNNConfig = CNNConfig()
 
 
+ICPStage = Literal["greedy", "exhaustive", "clusters", "validation"]
+ICP_STAGES = ("greedy", "exhaustive", "clusters", "validation")
+
+
 class ICPConfig(_Config):
-    """Invariant causal prediction settings (defaults from the ICP paper).
+    """Invariant causal prediction settings.
 
     The conditional independence test Y _||_ E | X_S compares the cross-validated
-    AUC of random forests on X_S and on (X_S, E) with DeLong's test.
+    AUC of random forests on X_S and on (X_S, E) with DeLong's test. The forest
+    and test defaults are those of Diaz Salas-Porras et al. (2022); the study of
+    that paper (its candidate variables and stages) is set in
+    configs/paper/icp.yaml.
 
     Attributes:
+        variables: Candidate variables, from pyrocast.icp.icp.ICP_VARIABLES; None
+            uses all of them.
+        n_type_codes: Number of the most common type codes kept as features of
+            each vegetation type variable (typeH, typeL); a variable left out
+            keeps every type code.
+        stages: Stages to run, see pyrocast.icp.icp.run. "validation" and, unless
+            exhaustive_variables is set, "exhaustive" and "clusters" need the
+            greedy exclusion order of "greedy".
         n_estimators: Trees of the random forests inside the test.
         max_depth: Maximum tree depth.
         class_weight: Class weighting of the forests.
-        random_state: Seed of the forests.
+        random_state: Seed of the forests and of the HSIC sample.
         n_jobs: Parallel tests (joblib convention, -1 = all cores).
         alpha: Significance level.
         environment: Environment variables E.
-        exhaustive_variables: Variables for exhaustive ICP; None takes the last
-            n_exhaustive variables of the greedy exclusion order.
+        exhaustive_variables: Variables for exhaustive ICP and HSIC clusters;
+            None takes the last n_exhaustive variables of the greedy exclusion
+            order.
         n_exhaustive: See exhaustive_variables.
-        min_subset_size: Smallest subset tested by exhaustive ICP.
+        min_subset_size: Smallest subset tested by exhaustive ICP (number of
+            variables) and by ICP on HSIC clusters (number of clusters).
         hsic_threshold: Normalised HSIC at which two variables share a cluster.
         hsic_samples: Random observations used to estimate HSIC.
         validation_n_estimators: Trees of the forests that validate the greedy
             ordering with event and spatial cross-validation.
     """
 
+    variables: list[str] | None = Field(None, min_length=2)
+    n_type_codes: dict[Literal["typeH", "typeL"], PositiveInt] = {}
+    stages: list[ICPStage] = Field(["greedy", "exhaustive", "clusters"], min_length=1)
     n_estimators: PositiveInt = 100
     max_depth: PositiveInt | None = 10
     class_weight: Literal["balanced", "balanced_subsample"] | None = (
@@ -283,9 +305,51 @@ class ICPConfig(_Config):
     hsic_samples: int = Field(100, ge=10)
     validation_n_estimators: PositiveInt = 500
 
+    @field_validator("variables", "exhaustive_variables")
+    @classmethod
+    def _check_variables(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        from pyrocast.icp.icp import ICP_VARIABLES  # icp imports this module
+
+        unknown = [name for name in v if name not in ICP_VARIABLES]
+        if unknown:
+            raise ValueError(
+                f"Unknown ICP variables {unknown}; choose from {list(ICP_VARIABLES)}"
+            )
+        if len(set(v)) != len(v):
+            raise ValueError("ICP variables have duplicates")
+        return v
+
+    @field_validator("stages")
+    @classmethod
+    def _order_stages(cls, v: list[str]) -> list[str]:
+        if len(set(v)) != len(v):
+            raise ValueError("stages has duplicates")
+        return sorted(v, key=ICP_STAGES.index)
+
+    @model_validator(mode="after")
+    def _check_stages(self) -> "ICPConfig":
+        stages = set(self.stages)
+        needs_order = "validation" in stages or (
+            self.exhaustive_variables is None and stages & {"exhaustive", "clusters"}
+        )
+        if needs_order and "greedy" not in stages:
+            raise ValueError(
+                "stages 'validation', and 'exhaustive' or 'clusters' without "
+                "exhaustive_variables, need the 'greedy' stage"
+            )
+        if self.variables is not None and self.exhaustive_variables is not None:
+            outside = set(self.exhaustive_variables) - set(self.variables)
+            if outside:
+                raise ValueError(
+                    f"exhaustive_variables {sorted(outside)} are not in variables"
+                )
+        return self
+
 
 class ICPExperimentConfig(_ExperimentConfig):
-    """ICP experiment: all geostationary and ERA5 variables, event CV for the test."""
+    """ICP experiment: candidate variables in model.variables, CV for the test."""
 
     inputs: Inputs = "both"
     split: SplitConfig = SplitConfig(scheme="event_cv")
@@ -294,19 +358,64 @@ class ICPExperimentConfig(_ExperimentConfig):
     @model_validator(mode="after")
     def _check_icp(self) -> "ICPExperimentConfig":
         if self.inputs != "both" or self.era5_variables is not None:
-            raise ValueError("ICP uses all variables: inputs 'both', no era5_variables")
+            raise ValueError(
+                "ICP chooses its variables with model.variables: "
+                "inputs 'both', no era5_variables"
+            )
         if self.split.scheme == "holdout":
             raise ValueError("ICP needs a cross-validation split scheme")
-        if self.data.elevation_path is None:
-            raise ValueError("ICP needs data.elevation_path for the altitude variable")
+        uses_altitude = self.model.variables is None or "alt" in self.model.variables
+        if uses_altitude and self.data.elevation_path is None:
+            raise ValueError(
+                "ICP needs data.elevation_path for the altitude variable 'alt'"
+            )
         return self
 
 
 C = TypeVar("C", bound=BaseModel)
 
 
+_ENV_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def expand_env_vars(value: Any) -> Any:
+    """Replace ``${NAME}`` in every string of a loaded YAML document.
+
+    Lets configs name machine-specific locations (e.g. ``root: ${PYROCAST_DATA}``)
+    without hard-coding them.
+
+    Args:
+        value: A loaded YAML document, or part of one.
+
+    Returns:
+        The same structure with environment variables substituted.
+
+    Raises:
+        ValueError: If a referenced environment variable is not set.
+    """
+    if isinstance(value, dict):
+        return {k: expand_env_vars(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_env_vars(v) for v in value]
+    if isinstance(value, str):
+
+        def substitute(match: re.Match) -> str:
+            name = match.group(1)
+            if name not in os.environ:
+                raise ValueError(
+                    f"Config uses ${{{name}}} but the environment variable {name} "
+                    f"is not set (e.g. export {name}=/path/to/data)"
+                )
+            return os.environ[name]
+
+        return _ENV_VAR.sub(substitute, value)
+    return value
+
+
 def load_config(path: str | Path, config_cls: type[C]) -> C:
     """Load and validate a YAML config file.
+
+    ``${NAME}`` in string values is replaced by the environment variable NAME.
 
     Args:
         path: Path to the YAML file.
@@ -316,4 +425,4 @@ def load_config(path: str | Path, config_cls: type[C]) -> C:
         The validated config.
     """
     with open(path) as f:
-        return config_cls.model_validate(yaml.safe_load(f))
+        return config_cls.model_validate(expand_env_vars(yaml.safe_load(f)))

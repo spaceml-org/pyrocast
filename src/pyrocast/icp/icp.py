@@ -1,22 +1,24 @@
 """
 Invariant causal prediction (ICP) of pyroCb drivers.
 
-Implements "Identifying the Causes of Pyrocumulonimbus (PyroCb)" (Díaz
+The method of "Identifying the Causes of Pyrocumulonimbus (PyroCb)" (Díaz
 Salas-Porras et al., NeurIPS 2022 Causal ML workshop, arXiv:2211.08883):
 
 - the conditional independence test Y _||_ E | X_S compares the out-of-fold AUC
   of random forests on X_S and on (X_S, E) with DeLong's test, where E is the
-  wildfire longitude, latitude and date and folds group observations by wildfire;
+  environment (e.g. wildfire longitude, latitude and date) and folds group
+  observations by wildfire;
 - greedy ICP removes, one at a time, the variable whose removal gives the
   largest p-value;
-- exhaustive ICP tests every large subset of the variables left by greedy ICP;
-- ICP on clusters groups dependent variables by normalised HSIC (Appendix A.2);
-- the greedy ordering is validated with event and spatial cross-validation
-  (Figure 3).
+- exhaustive ICP tests every large subset of a set of variables;
+- ICP on clusters groups dependent variables by normalised HSIC;
+- the greedy ordering is validated with event and spatial cross-validation.
 
-Each of the 28 candidate variables is summarised by 11 spatial statistics, except
-the categorical vegetation types, summarised by the fraction of pixels of their
-most common type codes.
+Each candidate variable is a block of features: the 11 spatial statistics, or
+for the categorical vegetation types the fraction of pixels of each type code.
+Which variables, stages and settings are used is set by ICPConfig; the paper's
+study is configs/paper/icp.yaml, and pyrocast.paper compares its results with
+the published ones.
 """
 
 import itertools
@@ -50,18 +52,16 @@ from pyrocast.utils.data.features import (
 from pyrocast.utils.experiment import experiment_main, save_run
 from pyrocast.utils.metrics import auc_or_nan
 
-# Candidate causes of the ICP paper (Table 1 plus wind speeds and altitude). The
-# vegetation types enter as typeH and typeL, not as summary statistics.
-ICP_VARIABLES = (
+# Every variable that can be a candidate cause: the geostationary channels, the
+# ERA5 variables, the wind speeds and altitude. The vegetation types enter as
+# typeH and typeL (type-code fractions), not as summary statistics.
+ICP_VARIABLES = tuple(
     list(GEO_VARIABLES)
     + [v for v in ERA5_VARIABLES if v not in VEGETATION_TYPES.values()]
     + list(WIND_SPEEDS)
     + [ALTITUDE]
     + list(VEGETATION_TYPES)
 )
-# Type codes kept per vegetation variable, the most common ones in the data (the
-# paper's 296 features hold 4 for high and 6 for low vegetation).
-N_TYPE_CODES_KEPT = {"typeH": 4, "typeL": 6}
 
 
 # ---------------------------------------------------------------------------
@@ -96,28 +96,37 @@ def environment(index: pd.DataFrame, names: list[str]) -> np.ndarray:
 
 
 def icp_blocks(
-    index: pd.DataFrame, table: pd.DataFrame, elevation_path: Path
+    index: pd.DataFrame,
+    table: pd.DataFrame,
+    variables: list[str],
+    elevation_path: Path | None = None,
+    n_type_codes: dict[str, int] | None = None,
 ) -> dict[str, np.ndarray]:
     """
-    Feature block of every candidate variable.
+    Feature block of each candidate variable.
 
     Args:
         index: sample index
         table: feature table from get_feature_table
-        elevation_path: elevation grid for the altitude variable
+        variables: names from ICP_VARIABLES, in output order
+        elevation_path: elevation grid, needed for the altitude variable
+        n_type_codes: number of the most common type codes kept for each
+            vegetation type variable; others keep every type code
 
     Returns:
-        dict from each name in ICP_VARIABLES to an array of shape
-        (len(index), n_features)
+        dict from each variable to an array of shape (len(index), n_features)
     """
+    n_type_codes = n_type_codes or {}
     blocks = {}
-    for variable in ICP_VARIABLES:
+    for variable in variables:
         if variable == ALTITUDE:
+            if elevation_path is None:
+                raise ValueError("The altitude variable needs an elevation grid")
             blocks[variable] = altitude_features(index, elevation_path)
             continue
         x, _ = sample_features(index, table, [variable])
-        if variable in VEGETATION_TYPES:
-            common = np.argsort(-x.mean(axis=0))[: N_TYPE_CODES_KEPT[variable]]
+        if variable in n_type_codes:
+            common = np.argsort(-x.mean(axis=0))[: n_type_codes[variable]]
             x = x[:, np.sort(common)]
         blocks[variable] = x
     return blocks
@@ -228,7 +237,8 @@ class ConditionalIndependenceTest:
         if self.cache is not None and self.cache.exists():
             for line in self.cache.read_text().splitlines():
                 record = json.loads(line)
-                self.results[self.key(record["subset"])] = record
+                if all(v in self.order for v in record["subset"]):
+                    self.results[self.key(record["subset"])] = record
 
     def key(self, subset) -> tuple[str, ...]:
         """Canonical (store-ordered) form of a subset."""
@@ -413,7 +423,7 @@ def _rbf_gram(x: np.ndarray) -> np.ndarray:
 def normalised_hsic(x: np.ndarray, z: np.ndarray) -> float:
     """
     Normalised HSIC (centred kernel alignment) of two multivariate samples with
-    RBF kernels, as in pyrocast.icp.hsic.hsicRBF_jax.
+    RBF kernels.
 
     Args:
         x: array of shape (n, p)
@@ -579,11 +589,28 @@ def _stage(path: Path, compute):
     return result
 
 
+def _check_saved_variables(path: Path, saved: list[str], expected: list[str]):
+    """Refuse a saved stage computed for other variables than the config's."""
+    if sorted(saved) != sorted(expected):
+        raise ValueError(
+            f"{path} was computed for variables {saved}, not {expected}: "
+            "use another experiment_name or output_dir, or delete the file"
+        )
+
+
 def run(cfg: ICPExperimentConfig) -> dict:
     """
-    Run greedy ICP, exhaustive ICP, ICP on HSIC clusters and the validation of
-    the greedy ordering. Each stage is saved to the run directory and reloaded
-    when the run is repeated; test results are cached in icp_tests.jsonl.
+    Run the ICP stages of cfg.model.stages on cfg.model.variables:
+
+    - greedy: greedy ICP from all the variables, and its causal set;
+    - exhaustive: exhaustive ICP on model.exhaustive_variables, or the last
+      model.n_exhaustive variables of the greedy order;
+    - clusters: ICP on HSIC clusters of the same variables;
+    - validation: event and spatial CV AUC along the greedy order.
+
+    Each stage is saved to the run directory (greedy.json, exhaustive.json,
+    clusters.json, validation.json) and reloaded when the run is repeated; test
+    results are cached in icp_tests.jsonl.
 
     Args:
         cfg: ICP experiment config
@@ -594,6 +621,8 @@ def run(cfg: ICPExperimentConfig) -> dict:
     run_dir = cfg.run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
     m = cfg.model
+    stages = set(m.stages)
+    variables = list(m.variables or ICP_VARIABLES)
     index = get_sample_index(cfg.data, cfg.mode)
     logging.info(
         "Sample index (%s): %d samples, %d positive, %d wildfires",
@@ -603,7 +632,9 @@ def run(cfg: ICPExperimentConfig) -> dict:
         index.wildfire_id.nunique(),
     )
     table = get_feature_table(cfg.data, index)
-    blocks = icp_blocks(index, table, cfg.data.elevation_path)
+    blocks = icp_blocks(
+        index, table, variables, cfg.data.elevation_path, m.n_type_codes
+    )
     y = index.label.to_numpy(dtype=int)
     folds = index.wildfire_id.map(wildfire_folds(index, cfg.split)).to_numpy()
     test = ConditionalIndependenceTest(
@@ -614,79 +645,97 @@ def run(cfg: ICPExperimentConfig) -> dict:
         m,
         cache=run_dir / "icp_tests.jsonl",
     )
-    variables = list(ICP_VARIABLES)
 
     full = test([variables])[0]
-    steps = _stage(run_dir / "greedy.json", lambda: greedy_icp(test, variables))
-    order = [s["excluded"] for s in steps]
-    causal = greedy_causal_set(steps, m.alpha)
-
-    selected = m.exhaustive_variables or order[-m.n_exhaustive :]
-    selected = list(test.key(selected))
-    exhaustive = _stage(
-        run_dir / "exhaustive.json",
-        lambda: {
-            "variables": selected,
-            **exhaustive_icp(
-                test, subsets_of_size(selected, m.min_subset_size), m.alpha
-            ),
-        },
-    )
-
-    def clusters_stage():
-        matrix = hsic_matrix(blocks, selected, m.hsic_samples, m.random_state)
-        clusters = hsic_clusters(matrix, selected, m.hsic_threshold)
-        subsets = cluster_subsets(clusters, selected, m.min_subset_size)
-        return {
-            "variables": selected,
-            "hsic": matrix.tolist(),
-            "clusters": clusters,
-            **exhaustive_icp(test, subsets, m.alpha),
-        }
-
-    clustered = _stage(run_dir / "clusters.json", clusters_stage)
-
-    def validation_stage():
-        schemes = {}
-        for scheme in ("event_cv", "spatial_cv"):
-            split = SplitConfig(
-                scheme=scheme, n_folds=cfg.split.n_folds, seed=cfg.split.seed
-            )
-            fold_of = wildfire_folds(index, split)
-            schemes[scheme] = index.wildfire_id.map(fold_of).to_numpy()
-        return validate_ordering(blocks, y, order, schemes, m)
-
-    validation = _stage(run_dir / "validation.json", validation_stage)
-
     summary = {
+        "variables": variables,
         "n_samples": len(index),
         "n_positive": int(y.sum()),
         "n_events": int(index.event_id.nunique()),
         "n_wildfires": int(index.wildfire_id.nunique()),
         "n_features": int(sum(b.shape[1] for b in blocks.values())),
         "full_set_test": {k: v for k, v in full.items() if k != "subset"},
-        "greedy_order": order,
-        "greedy_pvalues": [s["pval_1tail"] for s in steps],
-        "greedy_causal_set": causal,
-        "exhaustive": {
+    }
+
+    order = None
+    if "greedy" in stages:
+        path = run_dir / "greedy.json"
+        steps = _stage(path, lambda: greedy_icp(test, variables))
+        order = [s["excluded"] for s in steps]
+        _check_saved_variables(path, order, variables)
+        summary |= {
+            "greedy_order": order,
+            "greedy_pvalues": [s["pval_1tail"] for s in steps],
+            "greedy_causal_set": greedy_causal_set(steps, m.alpha),
+        }
+        logging.info("Greedy ICP causal set: %s", summary["greedy_causal_set"])
+
+    selected = m.exhaustive_variables
+    if selected is None and order is not None:
+        selected = order[-m.n_exhaustive :]
+    if selected is not None:
+        selected = list(test.key(selected))
+
+    if "exhaustive" in stages:
+        path = run_dir / "exhaustive.json"
+        exhaustive = _stage(
+            path,
+            lambda: {
+                "variables": selected,
+                **exhaustive_icp(
+                    test, subsets_of_size(selected, m.min_subset_size), m.alpha
+                ),
+            },
+        )
+        _check_saved_variables(path, exhaustive["variables"], selected)
+        summary["exhaustive"] = {
             k: exhaustive[k]
             for k in ("variables", "n_tested", "n_accepted", "intersection")
-        }
-        | {"n_defining_sets": len(exhaustive["defining_sets"])},
-        "clusters": {
+        } | {"n_defining_sets": len(exhaustive["defining_sets"])}
+
+    if "clusters" in stages:
+
+        def clusters_stage():
+            matrix = hsic_matrix(blocks, selected, m.hsic_samples, m.random_state)
+            clusters = hsic_clusters(matrix, selected, m.hsic_threshold)
+            subsets = cluster_subsets(clusters, selected, m.min_subset_size)
+            return {
+                "variables": selected,
+                "hsic": matrix.tolist(),
+                "clusters": clusters,
+                **exhaustive_icp(test, subsets, m.alpha),
+            }
+
+        path = run_dir / "clusters.json"
+        clustered = _stage(path, clusters_stage)
+        _check_saved_variables(path, clustered["variables"], selected)
+        summary["clusters"] = {
             k: clustered[k]
-            for k in ("clusters", "n_tested", "n_accepted", "intersection")
-        },
-        "validation": {
+            for k in ("variables", "clusters", "n_tested", "n_accepted", "intersection")
+        }
+
+    if "validation" in stages:
+
+        def validation_stage():
+            schemes = {}
+            for scheme in ("event_cv", "spatial_cv"):
+                split = SplitConfig(
+                    scheme=scheme, n_folds=cfg.split.n_folds, seed=cfg.split.seed
+                )
+                fold_of = wildfire_folds(index, split)
+                schemes[scheme] = index.wildfire_id.map(fold_of).to_numpy()
+            return validate_ordering(blocks, y, order, schemes, m)
+
+        validation = _stage(run_dir / "validation.json", validation_stage)
+        summary["validation"] = {
             scheme: {
                 "auc": [v["auc"] for v in validation if v["scheme"] == scheme],
                 "auc_std": [v["auc_std"] for v in validation if v["scheme"] == scheme],
             }
             for scheme in ("event_cv", "spatial_cv")
-        },
-    }
+        }
+
     save_run(run_dir, cfg, summary)
-    logging.info("Greedy ICP causal set: %s", causal)
     return summary
 
 
