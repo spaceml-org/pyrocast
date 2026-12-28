@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the Pyrocast paper below."
+title: "pyrocast"
+abstract: "End-to-end ML pipeline for prediction of extreme wildfires and pyrocumulonimbus clouds"
+type: software
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/spaceml-org/pyrocast"
+authors:
+  - given-names: Kenza
+    family-names: Tazi
+  - given-names: Emiliano
+    family-names: Díaz Salas-Porras
+  - given-names: Ashwin
+    family-names: Braude
+  - given-names: Daniel
+    family-names: Okoh
+preferred-citation:
+  type: conference-paper
+  title: "Pyrocast: a Machine Learning Pipeline to Forecast Pyrocumulonimbus (PyroCb) Clouds"
+  authors:
+    - given-names: Kenza
+      family-names: Tazi
+    - given-names: Emiliano
+      family-names: Díaz Salas-Porras
+    - given-names: Ashwin
+      family-names: Braude
+    - given-names: Daniel
+      family-names: Okoh
+    - given-names: Kara D.
+      family-names: Lamb
+    - given-names: Duncan
+      family-names: Watson-Parris
+    - given-names: Paula
+      family-names: Harder
+    - given-names: Nis
+      family-names: Meinert
+  collection-title: "Tackling Climate Change with Machine Learning: workshop at NeurIPS 2022"
+  year: 2022
+  url: "https://arxiv.org/abs/2211.13052"
+  identifiers:
+    - type: doi
+      value: 10.48550/arXiv.2211.13052
+      description: arXiv DOI
