@@ -8,6 +8,7 @@ from pyrocast.config import (
     CNNConfig,
     CNNExperimentConfig,
     DataConfig,
+    ICPConfig,
     ICPExperimentConfig,
     RFExperimentConfig,
     RandomForestConfig,
@@ -120,6 +121,32 @@ class TestLoadConfig:
         with pytest.raises(ValidationError):
             load_config(path, CNNExperimentConfig)
 
+    def _rf_with_root(self, tmp_path, root):
+        return self._write(
+            tmp_path,
+            {
+                "experiment_name": "rf",
+                "output_dir": str(tmp_path / "out"),
+                "data": {"root": root, "elevation_path": None},
+            },
+        )
+
+    def test_expands_env_var_in_root(self, tmp_path, data_root, monkeypatch):
+        monkeypatch.setenv("PYROCAST_DATA", str(data_root))
+        path = self._rf_with_root(tmp_path, "${PYROCAST_DATA}")
+        assert load_config(path, RFExperimentConfig).data.root == data_root
+
+    def test_expands_env_var_inside_path(self, tmp_path, data_root, monkeypatch):
+        monkeypatch.setenv("PYROCAST_DATA", str(data_root.parent))
+        path = self._rf_with_root(tmp_path, f"${{PYROCAST_DATA}}/{data_root.name}")
+        assert load_config(path, RFExperimentConfig).data.root == data_root
+
+    def test_unset_env_var_is_reported(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("PYROCAST_DATA", raising=False)
+        path = self._rf_with_root(tmp_path, "${PYROCAST_DATA}")
+        with pytest.raises(ValueError, match="PYROCAST_DATA is not set"):
+            load_config(path, RFExperimentConfig)
+
 
 class TestMode:
     def _cfg(self, tmp_path, data_root, **kwargs):
@@ -206,5 +233,13 @@ class TestICPExperimentConfig:
             self._cfg(tmp_path, data_root, split=SplitConfig(scheme="holdout"))
 
     def test_rejects_subset_of_inputs(self, tmp_path, data_root):
-        with pytest.raises(ValidationError, match="all variables"):
+        with pytest.raises(ValidationError, match="model.variables"):
             self._cfg(tmp_path, data_root, inputs="era5")
+
+    def test_elevation_only_for_altitude(self, tmp_path, data_root):
+        model = ICPConfig(variables=["ch1", "cape"])
+        cfg = self._cfg(tmp_path, data_root, elevation=False, model=model)
+        assert cfg.data.elevation_path is None
+        with pytest.raises(ValidationError, match="elevation"):
+            model = ICPConfig(variables=["ch1", "alt"])
+            self._cfg(tmp_path, data_root, elevation=False, model=model)

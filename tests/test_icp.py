@@ -174,36 +174,82 @@ def test_oof_predictions_do_not_use_own_fold():
     )
 
 
+def test_config_stages_and_variables():
+    cfg = icp.ICPConfig(stages=["validation", "greedy"])
+    assert cfg.stages == ["greedy", "validation"]
+    with pytest.raises(ValueError, match="greedy"):
+        icp.ICPConfig(stages=["exhaustive"])
+    with pytest.raises(ValueError, match="greedy"):
+        icp.ICPConfig(stages=["validation"], exhaustive_variables=["ch1", "ch2"])
+    # exhaustive ICP alone, on given variables
+    icp.ICPConfig(stages=["exhaustive"], exhaustive_variables=["ch1", "ch2"])
+    with pytest.raises(ValueError, match="Unknown ICP variables"):
+        icp.ICPConfig(variables=["ch1", "nope"])
+    with pytest.raises(ValueError, match="not in variables"):
+        icp.ICPConfig(variables=["ch1", "ch2"], exhaustive_variables=["ch1", "cape"])
+
+
+def _write_config(path, data_root, out, model, elevation=None):
+    data = {"root": str(data_root), "n_jobs": 1}
+    if elevation is not None:
+        data["elevation_path"] = str(elevation)
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "experiment_name": "icp",
+                "output_dir": str(out),
+                "data": data,
+                "split": {"scheme": "event_cv", "n_folds": 3},
+                "model": {"n_estimators": 3, "n_jobs": 1, **model},
+            }
+        )
+    )
+    return path
+
+
+def test_icp_main_variables_and_stages(tmp_path, data_root):
+    # no altitude, so no elevation grid; only the stages asked for
+    model = {
+        "variables": ["ch1", "cape", "blh", "typeL"],
+        "stages": ["greedy", "exhaustive"],
+        "n_exhaustive": 3,
+        "min_subset_size": 2,
+    }
+    path = _write_config(tmp_path / "icp.yaml", data_root, tmp_path / "out", model)
+    icp.main(["--config", str(path)])
+    run_dir = tmp_path / "out" / "icp"
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+    assert metrics["variables"] == model["variables"]
+    assert sorted(metrics["greedy_order"]) == sorted(model["variables"])
+    assert metrics["n_features"] == 3 * 11 + 21  # every typeL code kept
+    assert metrics["exhaustive"]["n_tested"] == 4  # 3 pairs and the triple
+    assert "clusters" not in metrics and "validation" not in metrics
+    assert not (run_dir / "clusters.json").exists()
+    # a saved stage of other variables is refused
+    model["variables"] = ["ch1", "cape", "blh"]
+    _write_config(path, data_root, tmp_path / "out", model)
+    with pytest.raises(ValueError, match="greedy.json was computed"):
+        icp.main(["--config", str(path)])
+
+
 @pytest.mark.slow
-def test_icp_main(tmp_path, data_root):
+def test_icp_main_paper_study(tmp_path, data_root):
     lat, lon = np.arange(89.75, -90, -0.5), np.arange(0.25, 360, 0.5)
     elevation = tmp_path / "elev.nc"
     xr.Dataset(
         {"data": (("lat", "lon"), np.add.outer(lat, lon))},
         coords={"lat": lat, "lon": lon},
     ).to_netcdf(elevation)
-    path = tmp_path / "icp.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "experiment_name": "icp",
-                "output_dir": str(tmp_path / "out"),
-                "data": {
-                    "root": str(data_root),
-                    "n_jobs": 1,
-                    "elevation_path": str(elevation),
-                },
-                "split": {"scheme": "event_cv", "n_folds": 3},
-                "model": {
-                    "n_estimators": 3,
-                    "validation_n_estimators": 3,
-                    "n_jobs": 1,
-                    "n_exhaustive": 4,
-                    "min_subset_size": 3,
-                    "hsic_samples": 20,
-                },
-            }
-        )
+    model = {
+        "n_type_codes": {"typeH": 4, "typeL": 6},
+        "stages": ["greedy", "exhaustive", "clusters", "validation"],
+        "validation_n_estimators": 3,
+        "n_exhaustive": 4,
+        "min_subset_size": 3,
+        "hsic_samples": 20,
+    }
+    path = _write_config(
+        tmp_path / "icp.yaml", data_root, tmp_path / "out", model, elevation
     )
     icp.main(["--config", str(path)])
     run_dir = tmp_path / "out" / "icp"
