@@ -8,7 +8,7 @@ experiment_name: cnn
 output_dir: results/paper
 
 data:
-  root: /data/hpcdata/users/kenzi22/data/pyrocast
+  root: ${PYROCAST_DATA}
   index_cache: results/sample_index.csv
   countries: [Australia, US, Canada]  # the papers train on North America and Australia
   n_jobs: 16

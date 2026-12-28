@@ -10,7 +10,7 @@ inputs: both  # geostationary | era5 | both
 # era5_variables: [cape, blh, r650]  # subset of ERA5 (the paper's w3)
 
 data:
-  root: /data/hpcdata/users/kenzi22/data/pyrocast
+  root: ${PYROCAST_DATA}
   # Hourly flags of all events, built on first run and reused by every mode.
   index_cache: ../results/sample_index.csv
   # 11 statistics of every channel and hour, built on first use and shared.
