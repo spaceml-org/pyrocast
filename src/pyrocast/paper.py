@@ -288,6 +288,86 @@ def icp_report(icp_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def plot_greedy(greedy: list[dict], alpha: float = 0.05):
+    """
+    Plot greedy ICP (Figure 2 of the ICP paper): the p-value and the AUCs with
+    and without E after each variable is excluded.
+
+    Args:
+        greedy: contents of greedy.json
+        alpha: significance level drawn as a dashed line
+
+    Returns:
+        the matplotlib figure
+    """
+    import matplotlib.pyplot as plt
+
+    names = [s["excluded"] for s in greedy]
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    axes[0].plot(names, [s["pval_1tail"] for s in greedy], "o")
+    axes[0].axhline(alpha, color="grey", ls="--")
+    axes[0].set_ylabel("p-value")
+    axes[1].plot(names, [s["auc_E"] for s in greedy], "o", label="w/ E")
+    axes[1].plot(names, [s["auc_noE"] for s in greedy], "o", label="w/o E")
+    axes[1].set_ylabel("AUC")
+    axes[1].legend()
+    for ax in axes:
+        ax.tick_params(axis="x", rotation=90)
+        ax.set_xlabel("excluded variable")
+    return fig
+
+
+def plot_validation(validation: list[dict]):
+    """
+    Plot the validation of greedy ICP (Figure 3 of the ICP paper): event-CV and
+    spatial-CV AUC after each greedy step.
+
+    Args:
+        validation: contents of validation.json
+
+    Returns:
+        the matplotlib figure
+    """
+    import matplotlib.pyplot as plt
+
+    validation = pd.DataFrame(validation)
+    validation["label"] = validation.excluded.fillna("none")
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    for scheme, g in validation.groupby("scheme"):
+        g = g.sort_values("n_excluded")
+        axes[0].plot(g.label, g.auc, "o", label=scheme)
+        axes[1].plot(g.label, g.auc_std, "o", label=scheme)
+    axes[0].set_ylabel("mean AUC")
+    axes[1].set_ylabel("std AUC")
+    for ax in axes:
+        ax.tick_params(axis="x", rotation=90)
+        ax.set_xlabel("sequence of excluded variables")
+        ax.legend()
+    return fig
+
+
+def plot_hsic(clusters: dict):
+    """
+    Plot the normalised HSIC between variables (Figure 4 of the ICP paper).
+
+    Args:
+        clusters: contents of clusters.json
+
+    Returns:
+        the matplotlib figure
+    """
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    im = ax.imshow(np.array(clusters["hsic"], dtype=float))
+    fig.colorbar(im)
+    ticks = np.arange(len(clusters["variables"]))
+    ax.set_xticks(ticks, clusters["variables"], rotation=90)
+    ax.set_yticks(ticks, clusters["variables"])
+    ax.set_title("Normalised HSIC")
+    return fig
+
+
 def plot_figures(results: pd.DataFrame, icp_dir: Path, out_dir: Path) -> list[Path]:
     """
     Plot Figure 1 of the Pyrocast paper and Figures 2-4 of the ICP paper.
@@ -337,52 +417,18 @@ def plot_figures(results: pd.DataFrame, icp_dir: Path, out_dir: Path) -> list[Pa
         fig.savefig(paths[-1], dpi=150, bbox_inches="tight")
         plt.close(fig)
 
+    figures = []
     if (icp_dir / "greedy.json").exists():
         greedy = json.loads((icp_dir / "greedy.json").read_text())
-        names = [s["excluded"] for s in greedy]
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-        axes[0].plot(names, [s["pval_1tail"] for s in greedy], "o")
-        axes[0].axhline(0.05, color="grey", ls="--")
-        axes[0].set_ylabel("p-value")
-        axes[1].plot(names, [s["auc_E"] for s in greedy], "o", label="w/ E")
-        axes[1].plot(names, [s["auc_noE"] for s in greedy], "o", label="w/o E")
-        axes[1].set_ylabel("AUC")
-        axes[1].legend()
-        for ax in axes:
-            ax.tick_params(axis="x", rotation=90)
-            ax.set_xlabel("excluded variable")
-        paths.append(out_dir / "fig2_greedy_icp.png")
-        fig.savefig(paths[-1], dpi=150, bbox_inches="tight")
-        plt.close(fig)
-
+        figures.append(("fig2_greedy_icp.png", plot_greedy(greedy)))
     if (icp_dir / "validation.json").exists():
-        validation = pd.DataFrame(json.loads((icp_dir / "validation.json").read_text()))
-        validation["label"] = validation.excluded.fillna("none")
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-        for scheme, g in validation.groupby("scheme"):
-            g = g.sort_values("n_excluded")
-            axes[0].plot(g.label, g.auc, "o", label=scheme)
-            axes[1].plot(g.label, g.auc_std, "o", label=scheme)
-        axes[0].set_ylabel("mean AUC")
-        axes[1].set_ylabel("std AUC")
-        for ax in axes:
-            ax.tick_params(axis="x", rotation=90)
-            ax.set_xlabel("sequence of excluded variables")
-            ax.legend()
-        paths.append(out_dir / "fig3_greedy_validation.png")
-        fig.savefig(paths[-1], dpi=150, bbox_inches="tight")
-        plt.close(fig)
-
+        validation = json.loads((icp_dir / "validation.json").read_text())
+        figures.append(("fig3_greedy_validation.png", plot_validation(validation)))
     if (icp_dir / "clusters.json").exists():
         clusters = json.loads((icp_dir / "clusters.json").read_text())
-        fig, ax = plt.subplots(figsize=(6, 5))
-        im = ax.imshow(np.array(clusters["hsic"], dtype=float))
-        fig.colorbar(im)
-        ticks = np.arange(len(clusters["variables"]))
-        ax.set_xticks(ticks, clusters["variables"], rotation=90)
-        ax.set_yticks(ticks, clusters["variables"])
-        ax.set_title("Normalised HSIC")
-        paths.append(out_dir / "fig4_hsic.png")
+        figures.append(("fig4_hsic.png", plot_hsic(clusters)))
+    for name, fig in figures:
+        paths.append(out_dir / name)
         fig.savefig(paths[-1], dpi=150, bbox_inches="tight")
         plt.close(fig)
     return paths

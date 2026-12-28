@@ -112,7 +112,7 @@ pyrocast-train-rf --config configs/random_forest.yaml
 pyrocast-train-cnn --config configs/cnn.yaml
 ```
 
-`configs/random_forest.yaml` and `configs/cnn.yaml` train on every event; the `*_smoke.yaml` versions use the first 100 events as a quick check.
+`configs/random_forest.yaml` and `configs/cnn.yaml` train on every event; the `*_smoke.yaml` versions use the first 100 events as a quick check. After training, [`examples/forecast.ipynb`](examples/forecast.ipynb) loads both models and evaluates them on their test sets.
 
 Each config sets a `mode`:
 
@@ -155,7 +155,7 @@ pyrocast-icp --config configs/icp_smoke.yaml          # quick check: 800 events,
 pyrocast-icp --config configs/paper/icp.yaml          # the paper's study; or: sbatch slurm/paper_icp.sh [config]
 ```
 
-*Data.** Samples follow `mode` (the paper uses `forecast`: inputs at t, pyroCb flag at t + 6h). `model.variables` picks the candidate variables from the 28 in `ICP_VARIABLES`: the 6 channels, the 17 continuous ERA5 variables, the wind speeds `uv10` and `uv250`, altitude `alt`, and the vegetation types `typeH` and `typeL`. Leave it out to use all of them. Each variable is a block of features: the 11 summary statistics used by the random forest, or, for `typeH` and `typeL`, the fraction of pixels of each type code. `model.n_type_codes` keeps only the most common codes (all 21 are kept otherwise). `alt` is computed from `data.elevation_path`, which is needed only when `alt` is a candidate. The environment E is chosen from wildfire longitude, latitude and observation date as a fractional year (`model.environment`).
+**Data.** Samples follow `mode` (the paper uses `forecast`: inputs at t, pyroCb flag at t + 6h). `model.variables` picks the candidate variables from the 28 in `ICP_VARIABLES`: the 6 channels, the 17 continuous ERA5 variables, the wind speeds `uv10` and `uv250`, altitude `alt`, and the vegetation types `typeH` and `typeL`. Leave it out to use all of them. Each variable is a block of features: the 11 summary statistics used by the random forest, or, for `typeH` and `typeL`, the fraction of pixels of each type code. `model.n_type_codes` keeps only the most common codes (all 21 are kept otherwise). `alt` is computed from `data.elevation_path`, which is needed only when `alt` is a candidate. The environment E is chosen from wildfire longitude, latitude and observation date as a fractional year (`model.environment`).
 
 **Conditional independence test.** To test Y ⫫ E | X_S for a subset S (`ConditionalIndependenceTest`), the code trains two random forests, one on X_S and one on (X_S, E), and gets out-of-fold predictions from both with folds grouped by wildfire (`split`). It then compares their AUCs with DeLong's test for correlated AUCs. The one-tailed p-value tests the null hypothesis "adding E does not improve the AUC", and S is accepted when p > `alpha`. Results are cached by subset, so each subset is tested only once across all stages.
 
@@ -168,7 +168,7 @@ pyrocast-icp --config configs/paper/icp.yaml          # the paper's study; or: s
 | `clusters` | `clusters.json` | Estimates the normalised HSIC between every pair of the same variables on `hsic_samples` random observations, and groups each variable with the others whose HSIC is at least `hsic_threshold`. It then runs exhaustive ICP on unions of at least `min_subset_size` clusters, so that strongly dependent variables are kept or dropped together. |
 | `validation` | `validation.json` | After each greedy step, trains forests with `validation_n_estimators` trees on the variables left and reports their event-CV and spatial-CV AUC. |
 
-`validation` needs `greedy`, and so do `exhaustive` and `clusters` unless `exhaustive_variables` is set. Every test is also appended to `icp_tests.json`, and finished stages are reloaded rather than recomputed, so a resubmitted job picks up where it stopped. A saved stage computed for different variables is refused, so change `experiment_name` when you change `model.variables`. `metrics.json` summarises the sample counts, the full-set test and the results of each stage that ran.
+`validation` needs `greedy`, and so do `exhaustive` and `clusters` unless `exhaustive_variables` is set. Every test is also appended to `icp_tests.jsonl`, and finished stages are reloaded rather than recomputed, so a resubmitted job picks up where it stopped. A saved stage computed for different variables is refused, so change `experiment_name` when you change `model.variables`. `metrics.json` summarises the sample counts, the full-set test and the results of each stage that ran. [`examples/icp.ipynb`](examples/icp.ipynb) reads a finished run and plots each stage.
 
 ## Papers
 
