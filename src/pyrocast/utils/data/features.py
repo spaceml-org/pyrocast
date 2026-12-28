@@ -20,7 +20,7 @@ import yaml
 from joblib import Parallel, delayed
 from scipy.interpolate import RegularGridInterpolator
 
-from pyrocast.config import ERA5_VARIABLES, DataConfig, Mode
+from pyrocast.config import ERA5_VARIABLES, DataConfig, Mode, expand_env_vars
 from pyrocast.utils.data.dataload import get_sample_index, read_cubes
 
 PERCENTILES = (1, 5, 25, 50, 75, 95, 99)
@@ -322,7 +322,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     with open(args.config) as f:
-        cfg = DataConfig.model_validate(yaml.safe_load(f)["data"])
+        cfg = DataConfig.model_validate(expand_env_vars(yaml.safe_load(f))["data"])
     if cfg.feature_cache is None:
         raise ValueError("data.feature_cache is not set")
     index = pd.concat([get_sample_index(cfg, mode) for mode in get_args(Mode)])

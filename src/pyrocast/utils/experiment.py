@@ -11,7 +11,7 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel
 
-from pyrocast.config import SplitConfig
+from pyrocast.config import SplitConfig, expand_env_vars
 from pyrocast.utils.data.cross_validation import fold_splits
 
 
@@ -164,7 +164,7 @@ def load_experiments(path: str | Path, config_cls: type[BaseModel]) -> list:
         validated configs, in grid order
     """
     with open(path) as f:
-        raw = yaml.safe_load(f)
+        raw = expand_env_vars(yaml.safe_load(f))
     return [config_cls.model_validate(run) for run in expand_grid(raw)]
 
 
