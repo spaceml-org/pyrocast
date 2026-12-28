@@ -9,6 +9,12 @@ description = "End-to-end ML pipeline for prediction of extreme wildfires and py
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+authors = [
+    { name = "Kenza Tazi" },
+    { name = "Emiliano Díaz Salas-Porras" },
+    { name = "Ashwin Braude" },
+    { name = "Daniel Okoh" },
+]
 
 classifiers = [
     "Development Status :: 3 - Alpha",
