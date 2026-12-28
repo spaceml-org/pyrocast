@@ -38,7 +38,7 @@ dependencies = [
     "pysolar",
     "pyyaml",
     "pytz",
-    "scikit-learn",
+    "scikit-learn==1.9.1",
     "scipy",
     "torch",
     "torchvision",
