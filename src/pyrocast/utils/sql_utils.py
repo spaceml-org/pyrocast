@@ -1,22 +1,44 @@
-# utilities for creating big query database from pandas dataframe
+"""
+Utilities to build the BigQuery table of wildfire snapshots to download.
 
-import pytz
+Splits each wildfire into 1-day pieces, picks the satellite and scan mode for
+each piece, lists the daytime snapshots to download, and reads and writes
+the BigQuery tables that track the download status.
+"""
+
+import logging
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import numpy as np
 import pandas as pd
+import pytz
 from google.cloud import bigquery
 from google.cloud.exceptions import NotFound
-
-# from sqlalchemy import create_engine
 from pysolar.solar import get_altitude
-from datetime import timezone, timedelta, datetime
-import numpy as np
-import logging
 
 loglevel = logging.INFO
 logfmt = "[%(levelname)s] %(asctime)s - %(message)s"
 logging.basicConfig(level=loglevel, format=logfmt)
 
 
-def insert_into_dataset(pyroCb_id, piece_id, band, date_idx, success, opts):
+def insert_into_dataset(
+    pyroCb_id: int, piece_id: int, band: int, date_idx: int, success: str, opts: Any
+) -> None:
+    """Set the download status of one snapshot band in the ``fires`` table.
+
+    The query is submitted but not waited for, so errors are not raised here.
+
+    Args:
+        pyroCb_id (int): pyroCb event id
+        piece_id (int): wildfire piece id within the event
+        band (int): band number
+        date_idx (int): snapshot index within the piece
+        success (str): new status, e.g. "success" or "fail"
+        opts (Any): options object whose ``bigquery`` attribute is the
+            BigQuery dataset holding the ``fires`` table
+    """
     client = bigquery.Client()
 
     query = "UPDATE {}.fires SET status = @success WHERE piece_id > 0 AND pyroCb_id = @pyroCb_id AND piece_id = @piece_id AND band = @band AND date_idx = @date_idx ORDER BY pyroCb_id, piece_id, date_idx, band, status".format(
@@ -36,12 +58,12 @@ def insert_into_dataset(pyroCb_id, piece_id, band, date_idx, success, opts):
     query_job = client.query(query, job_config=job_config)
 
 
-def create_dataset(dataset_id, region_name):
+def create_dataset(dataset_id: str, region_name: str) -> None:
     """Create a dataset in Google BigQuery if it does not exist.
 
-    :param dataset_id: Name of dataset
-    :param region_name: Region name for data center, i.e. europe-west2 for London
-    :return: Create dataset
+    Args:
+        dataset_id (str): name of the dataset
+        region_name (str): region of the data centre, e.g. europe-west2 for London
     """
 
     client = bigquery.Client()
@@ -56,19 +78,29 @@ def create_dataset(dataset_id, region_name):
         dataset = client.create_dataset(dataset)
 
 
-def insert_dataset(df, table):
-    """Insert data from a Pandas dataframe into Google BigQuery.
-    :param df: Name of Pandas dataframe
-    :param table: Name of BigQuery dataset and table, i.e. competitors.products
-    :return: BigQuery job object"""
+def insert_dataset(df: pd.DataFrame, table: str) -> bigquery.LoadJob:
+    """Insert data from a pandas DataFrame into Google BigQuery.
+
+    Args:
+        df (pd.DataFrame): data to insert
+        table (str): BigQuery dataset and table, e.g. "competitors.products"
+
+    Returns:
+        bigquery.LoadJob: the load job (call ``.result()`` to wait for it)
+    """
 
     client = bigquery.Client()
     return client.load_table_from_dataframe(df, table)
 
 
-def delete_dataset(dataset):
-    """This code deletes a big query data set
-    : param dataset: Name of big query data set
+def delete_dataset(dataset: str) -> None:
+    """Delete a BigQuery table, printing a message if it does not exist.
+
+    Despite the name, this deletes a table (``client.delete_table``), not a
+    whole dataset.
+
+    Args:
+        dataset (str): table to delete, e.g. "dataset.table"
     """
     client = bigquery.Client()
     try:
@@ -77,13 +109,16 @@ def delete_dataset(dataset):
         print("Dataset is not found.")
 
 
-# this figures out what UTC time we should start at for the satellite images
+def getlocalmidnightutc(currtimezone: str, currdate: str) -> str:
+    """Local midnight of a date, as a UTC time: where the satellite images start.
 
+    Args:
+        currtimezone (str): time zone name, e.g. "America/Anchorage"
+        currdate (str): date as "YYYY-MM-DD"
 
-def getlocalmidnightutc(currtimezone, currdate):
-    # currtimezone: current time zone, e.g. 'America/Anchorage'
-    # currdate: a string that gives the date as "YYYY-MM-DD"
-    # return the local midnight date/time given the timezone as UTC date/time ('%Y-%m-%d %H:%M:%S %Z%z')
+    Returns:
+        str: local midnight converted to UTC, e.g. "2019-06-01 08:00:00+00:00"
+    """
     localtz = pytz.timezone(currtimezone)
     utcdate = currdate
     yr, mo, day = utcdate.split("-")
@@ -93,11 +128,22 @@ def getlocalmidnightutc(currtimezone, currdate):
     return str(loc_dt.astimezone(utc))
 
 
-# calculates datetime sequence to download from start_datetime, end_datetime and frequency (in minutes)
-# start_datetime and end_datetime are assumed to have MM:SS=00:00
+def getDateTimes_for_wildfire_piece(
+    ini_time: datetime, size_days: float, freq: float
+) -> list[datetime]:
+    """Times to download over a wildfire piece, every ``freq`` minutes.
 
+    ``ini_time`` is assumed to be on the hour (MM:SS = 00:00).
 
-def getDateTimes_for_wildfire_piece(ini_time, size_days, freq):
+    Args:
+        ini_time (datetime): start of the piece
+        size_days (float): length of the piece in days
+        freq (float): sampling interval in minutes
+
+    Returns:
+        list[datetime]: times from ``ini_time`` (included) to
+        ``ini_time + size_days`` (excluded)
+    """
     end_time = ini_time + timedelta(days=size_days)
     return [
         (ini_time + timedelta(hours=freq * i / 60))
@@ -106,44 +152,56 @@ def getDateTimes_for_wildfire_piece(ini_time, size_days, freq):
 
 
 def solar_zenith_angle(lon: float, lat: float, date_time: datetime) -> float:
-    """
-    Calculates solar-zenith-angel
+    """Solar zenith angle at a location and time.
 
     Args:
-        lon (float): _description_
-        lat (float): _description_
-        date_time (float): _description_
+        lon (float): longitude in °E
+        lat (float): latitude in °N
+        date_time (datetime): time in UTC; any time zone it carries is
+            replaced by UTC
 
     Returns:
-        (float): solar zenith angle
+        float: solar zenith angle in degrees
     """
     dobj = date_time.replace(tzinfo=timezone.utc)
     sza = float(90) - get_altitude(lat, lon, dobj)
     return sza
 
 
-def filter_daytime_dates(lat, lon, dates_extract, thrs):
-    """
-    Filters datetime sequence based on solar-zenith-angle
+def filter_daytime_dates(
+    lat: float, lon: float, dates_extract: Sequence[datetime], thrs: float
+) -> list[datetime]:
+    """Keep the times when the sun is high enough at a location.
 
     Args:
-        lat (_type_): _description_
-        lon (_type_): _description_
-        dates_extract (_type_): _description_
-        thrs (_type_): _description_
+        lat (float): latitude in °N
+        lon (float): longitude in °E
+        dates_extract (Sequence[datetime]): times in UTC
+        thrs (float): maximum solar zenith angle in degrees
 
     Returns:
-        _type_: _description_
+        list[datetime]: the times whose solar zenith angle is below ``thrs``
     """
     szas = [
-        solar_zenith_angle(lat, lon, dates_extract[i])
+        solar_zenith_angle(lon, lat, dates_extract[i])
         for i in range(len(dates_extract))
     ]
     (indx,) = np.where(np.array(szas) < thrs)
     return [dates_extract[i] for i in indx]
 
 
-def getDatePieces(df, i, size_days):
+def getDatePieces(df: pd.DataFrame, i: int, size_days: float) -> list[datetime]:
+    """Start times of the pieces that row ``i`` of the wildfire table splits into.
+
+    Args:
+        df (pd.DataFrame): wildfires, with ``extract_ini_date_utc`` and
+            ``length_fire`` (in days) columns
+        i (int): row position in ``df``
+        size_days (float): length of each piece in days
+
+    Returns:
+        list[datetime]: start time of each piece, ``size_days`` apart
+    """
     ini = df.iloc[i].extract_ini_date_utc
     num_pieces = int(np.ceil(df.iloc[i].length_fire / size_days))
     days_add = np.linspace(0, size_days * (num_pieces), num_pieces + 1)
@@ -155,10 +213,27 @@ def getDatePieces(df, i, size_days):
     return date_list_ini
 
 
-def checkdate(curryear, currmonth, currday, opyear, opmonth, opday):
-    # check whether the date is before or after the satellite became operational
-    # currday,currmonth,currday - the date we want
-    # opyear,opmonth,opday - the date the satellite became operational
+def checkdate(
+    curryear: float,
+    currmonth: float,
+    currday: float,
+    opyear: float,
+    opmonth: float,
+    opday: float,
+) -> bool:
+    """Whether a date is on or after the date a satellite became operational.
+
+    Args:
+        curryear (float): year of the date to check
+        currmonth (float): month of the date to check
+        currday (float): day of the date to check
+        opyear (float): year the satellite became operational
+        opmonth (float): month the satellite became operational
+        opday (float): day the satellite became operational
+
+    Returns:
+        bool: True if the date is on or after the operational date
+    """
 
     if curryear > opyear:
         return True
@@ -177,8 +252,30 @@ def checkdate(curryear, currmonth, currday, opyear, opmonth, opday):
 
 
 def checkdatetime(
-    curryear, currmonth, currday, currhour, opyear, opmonth, opday, ophour
-):
+    curryear: float,
+    currmonth: float,
+    currday: float,
+    currhour: float,
+    opyear: float,
+    opmonth: float,
+    opday: float,
+    ophour: float,
+) -> bool:
+    """Whether a date and hour is on or after a reference date and hour.
+
+    Args:
+        curryear (float): year to check
+        currmonth (float): month to check
+        currday (float): day to check
+        currhour (float): hour to check
+        opyear (float): reference year
+        opmonth (float): reference month
+        opday (float): reference day
+        ophour (float): reference hour
+
+    Returns:
+        bool: True if the time to check is at or after the reference
+    """
     if curryear > opyear:
         return True
     elif curryear == opyear:
@@ -200,8 +297,22 @@ def checkdatetime(
         return False
 
 
-def getsatellite(latitude, longitude, currdate):
-    # figure out whether we would want himawari, goes-16, or goes-17
+def getsatellite(latitude: float, longitude: float, currdate: str) -> str:
+    """Pick the geostationary satellite that covers a location on a date.
+
+    Positive longitudes use Himawari (from July 2015). Negative longitudes
+    use GOES-16 east of 110°W (from 18 Dec 2017), and GOES-17 west of it
+    (from 12 Feb 2019, GOES-16 before that).
+
+    Args:
+        latitude (float): latitude in °N (not used)
+        longitude (float): longitude in °E
+        currdate (str): date as "YYYY-MM-DD"
+
+    Returns:
+        str: "Himawari", "GOES16", "GOES17", or "NaN" if no satellite was
+        operational on that date
+    """
     utcdate = currdate
     yr, mo, dy = utcdate.split("-")
     year = float(yr)
@@ -232,8 +343,18 @@ def getsatellite(latitude, longitude, currdate):
                 return "NaN"
 
 
-def getscanmode(currdatetime, satellite):
-    # figure out whether we would want himawari, goes-16, or goes-17
+def getscanmode(currdatetime: datetime | str, satellite: str) -> int | None:
+    """ABI scan mode of a GOES image at a given time.
+
+    Args:
+        currdatetime (datetime | str): time of the image, or a string like
+            "YYYY-MM-DD HH:MM:SS"
+        satellite (str): "Himawari", "GOES16" or "GOES17"
+
+    Returns:
+        int | None: None for Himawari; for GOES, 6 from 2019-04-02 16:00 UTC
+        and 3 before
+    """
     currdate = str(currdatetime).split()[0]
     currtime = str(currdatetime).split()[1]
     utcdate = currdate
@@ -244,22 +365,31 @@ def getscanmode(currdatetime, satellite):
     hour = float(currtime.split(":")[0])
 
     if satellite == "Himawari":
-        # Scan mode changed from 3 to 6 on 2019-04-02 16:00 UTC
         return None
     else:
+        # GOES scan mode changed from 3 to 6 on 2019-04-02 16:00 UTC
         if checkdatetime(year, month, day, hour, 2019, 4, 2, 16):
             return 6
         else:
             return 3
 
 
-# Function to "explode" wildfire location database into non-overlapping 1-day pieces (wildire_pieces)
-# # and snapshots-by-band  (wildfire_snapshots)
+def blowUpWildfires(wildfires: pd.DataFrame, size_days: float) -> pd.DataFrame:
+    """Split each wildfire into non-overlapping pieces of ``size_days`` days.
 
-# size_days: size of pieces
+    Args:
+        wildfires (pd.DataFrame): one row per wildfire, with
+            ``extract_longitude``, ``extract_latitude``, ``pyroCb_id``,
+            ``extract_ini_date_utc``, ``extract_end_date_utc`` and
+            ``length_fire`` (in days) columns
+        size_days (float): length of each piece in days
 
-
-def blowUpWildfires(wildfires, size_days):
+    Returns:
+        pd.DataFrame: one row per piece, with ``pyroCb_id``, ``piece_id``
+        (1, 2, ... within each wildfire), ``wildfire_piece_id``
+        ("<pyroCb_id>_<piece_id>"), ``longitude``, ``latitude``,
+        ``extract_ini_date`` and ``satellite``
+    """
 
     wildfire_pieces = wildfires.copy()
 
@@ -329,8 +459,26 @@ def blowUpWildfires(wildfires, size_days):
     return wildfire_pieces
 
 
-# find closest available goes data before or after a certain date
-def getIndx(type_dates, indx, i, maxLook, after):
+def getIndx(
+    type_dates: np.ndarray, indx: np.ndarray, i: int, maxLook: int, after: int
+) -> int:
+    """Offset to the nearest available GOES time before or after a wanted time.
+
+    Args:
+        type_dates (np.ndarray): for each time in the sorted list of all
+            times, 1 if it is an available GOES time and 2 if it is a
+            wanted time
+        indx (np.ndarray): positions of the wanted times in ``type_dates``
+        i (int): which wanted time to look from
+        maxLook (int): how many positions to look through
+        after (int): 1 to look forward, -1 to look backward
+
+    Returns:
+        int: signed offset from the wanted time to the nearest available time
+
+    Raises:
+        IndexError: if no available time is found within ``maxLook`` positions
+    """
     (indx2,) = np.where(
         type_dates[indx[i] + after * np.linspace(0, maxLook, maxLook + 1, dtype=int)]
         == 1
@@ -338,9 +486,27 @@ def getIndx(type_dates, indx, i, maxLook, after):
     return after * indx2[0]
 
 
-# Get a desired-date to available-goes date conversion table for all "extractable"dates in
-# wildfire_pieces dataframe
-def getDatesKeys(wildfire_pieces, available_goes_dates, size_days, freq):
+def getDatesKeys(
+    wildfire_pieces: pd.DataFrame,
+    available_goes_dates: np.ndarray,
+    size_days: float,
+    freq: float,
+) -> np.ndarray:
+    """Table matching each wanted time to the closest available GOES time.
+
+    Covers every ``freq``-minute time from the first piece's start to the
+    last piece's end.
+
+    Args:
+        wildfire_pieces (pd.DataFrame): wildfire pieces, with an
+            ``extract_ini_date`` column
+        available_goes_dates (np.ndarray): times of the available GOES images
+        size_days (float): length of each piece in days
+        freq (float): sampling interval in minutes
+
+    Returns:
+        np.ndarray: N x 2 array of (wanted time, closest available GOES time)
+    """
     min_ini_date = np.min(wildfire_pieces.extract_ini_date)
     max_ini_date = np.max(wildfire_pieces.extract_ini_date) + timedelta(days=size_days)
     period_all = max_ini_date - min_ini_date
@@ -379,19 +545,49 @@ def getDatesKeys(wildfire_pieces, available_goes_dates, size_days, freq):
     return dates_keys
 
 
-# find available date index for one date to extract
+def findDateKey(dates_extract: np.ndarray, dates_keys: np.ndarray, j: int) -> int:
+    """Row of ``dates_keys`` whose wanted time is ``dates_extract[j]``.
 
+    Args:
+        dates_extract (np.ndarray): wanted times
+        dates_keys (np.ndarray): table from ``getDatesKeys``
+        j (int): which wanted time to look up
 
-def findDateKey(dates_extract, dates_keys, j):
+    Returns:
+        int: row index in ``dates_keys``
+    """
     (indx,) = np.where(dates_extract[j] == dates_keys[:, 0])
     return indx[0]
 
 
-# constructs desired extract dates, filters by solar zenith angle and matches to available
-# dates in case it corresponds to GOES satellite
+def getDates(
+    wildfire_pieces: pd.DataFrame,
+    i: int,
+    size_days: float,
+    freq: float,
+    sza_thrs: float,
+    dates_keys: np.ndarray,
+) -> np.ndarray | None:
+    """Daytime snapshot times to download for one wildfire piece.
 
+    Lists the times every ``freq`` minutes over the piece, keeps those with
+    a solar zenith angle below ``sza_thrs``, and for GOES pieces replaces
+    each with the closest available GOES time.
 
-def getDates(wildfire_pieces, i, size_days, freq, sza_thrs, dates_keys):
+    Args:
+        wildfire_pieces (pd.DataFrame): wildfire pieces, with
+            ``extract_ini_date``, ``latitude``, ``longitude`` and
+            ``satellite`` columns
+        i (int): row position of the piece
+        size_days (float): length of each piece in days
+        freq (float): sampling interval in minutes
+        sza_thrs (float): maximum solar zenith angle in degrees
+        dates_keys (np.ndarray): table from ``getDatesKeys``
+
+    Returns:
+        np.ndarray | None: snapshot times, or None for a GOES piece with no
+        daytime times
+    """
     if i % 300 == 0:
         logging.info("i: " + str(i))
     dates_extract = getDateTimes_for_wildfire_piece(
@@ -422,12 +618,33 @@ def getDates(wildfire_pieces, i, size_days, freq, sza_thrs, dates_keys):
     return dates_extract
 
 
-# bands - bands to retrieve  dictionary by satllite
-# sza_thrs solar_zenith angle to use to filter out dates to sample
-# sampling frequency in minutes
 def blowUpWildfirePieces(
-    wildfire_pieces, bands, sza_thrs, size_days, freq, available_goes_dates
-):
+    wildfire_pieces: pd.DataFrame,
+    bands: dict[str, list[int]],
+    sza_thrs: float,
+    size_days: float,
+    freq: float,
+    available_goes_dates: np.ndarray,
+) -> pd.DataFrame:
+    """Split each wildfire piece into one row per snapshot time and band.
+
+    Pieces with no daytime snapshot are dropped. Each row gets a
+    ``status`` of "pending", or "outofview" for the Alaska fires that the
+    satellites cannot see.
+
+    Args:
+        wildfire_pieces (pd.DataFrame): output of ``blowUpWildfires``
+        bands (dict[str, list[int]]): bands to download for each satellite
+        sza_thrs (float): maximum solar zenith angle in degrees
+        size_days (float): length of each piece in days
+        freq (float): sampling interval in minutes
+        available_goes_dates (np.ndarray): times of the available GOES images
+
+    Returns:
+        pd.DataFrame: one row per piece, snapshot and band, with the piece
+        columns plus ``snapshot``, ``date_idx``, ``scanmode``, ``status``
+        and ``band``
+    """
 
     dates_keys = getDatesKeys(wildfire_pieces, available_goes_dates, size_days, freq)
 
@@ -477,8 +694,8 @@ def blowUpWildfirePieces(
     # download status pending/success/fail
     wildfire_snapshots["status"] = "pending"
     alaska_locations_outofview = [258, 259, 260, 265, 266]
-    wildfire_snapshots["status"].loc[
-        wildfire_snapshots.pyroCb_id.isin(alaska_locations_outofview)
+    wildfire_snapshots.loc[
+        wildfire_snapshots.pyroCb_id.isin(alaska_locations_outofview), "status"
     ] = "outofview"
 
     # blow up by bands
