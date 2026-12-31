@@ -694,6 +694,30 @@ def validate_ordering(
 # ---------------------------------------------------------------------------
 
 
+def _check_stage(path: Path, stamp: str):
+    """
+    Refuse a saved stage whose fingerprint, saved next to it (greedy.json ->
+    greedy.fingerprint), is not stamp or is missing.
+
+    Args:
+        path: JSON file of the stage; nothing is checked if it does not exist
+        stamp: fingerprint of the data and settings of the stage
+
+    Raises:
+        ValueError: if the saved stage has another or no fingerprint
+    """
+    if not path.exists():
+        return
+    stamp_path = path.with_suffix(".fingerprint")
+    saved = stamp_path.read_text().strip() if stamp_path.exists() else None
+    if saved != stamp:
+        raise ValueError(
+            f"{path} was computed with other variables, data or ICP settings "
+            f"than this run{' (it has no fingerprint)' if saved is None else ''}"
+            ": use another experiment_name or output_dir, or delete the file"
+        )
+
+
 def _stage(path: Path, compute, stamp: str):
     """
     Load a stage result from path, or compute and save it.
@@ -711,19 +735,12 @@ def _stage(path: Path, compute, stamp: str):
     Returns:
         the stage result
     """
-    stamp_path = path.with_suffix(".fingerprint")
     if path.exists():
-        saved = stamp_path.read_text().strip() if stamp_path.exists() else None
-        if saved != stamp:
-            raise ValueError(
-                f"{path} was computed with other variables, data or ICP settings "
-                f"than this run{' (it has no fingerprint)' if saved is None else ''}"
-                ": use another experiment_name or output_dir, or delete the file"
-            )
+        _check_stage(path, stamp)
         logging.info("Loading %s", path)
         return json.loads(path.read_text())
     result = compute()
-    _write_atomic(stamp_path, stamp + "\n")
+    _write_atomic(path.with_suffix(".fingerprint"), stamp + "\n")
     _write_atomic(path, json.dumps(result, indent=2))
     return result
 
@@ -777,6 +794,53 @@ def run(cfg: ICPExperimentConfig) -> dict:
         m,
         cache=run_dir / "icp_tests.jsonl",
     )
+    schemes = {}
+    if "validation" in stages:
+        for scheme in ("event_cv", "spatial_cv"):
+            split = SplitConfig(
+                scheme=scheme, n_folds=cfg.split.n_folds, seed=cfg.split.seed
+            )
+            fold_of = wildfire_folds(index, split)
+            schemes[scheme] = index.wildfire_id.map(fold_of).to_numpy()
+
+    def selection(order):
+        """Variables of exhaustive ICP and HSIC clusters, None if not known yet."""
+        selected = m.exhaustive_variables
+        if selected is None and order is not None:
+            selected = order[-m.n_exhaustive :]
+        return None if selected is None else list(test.key(selected))
+
+    def stage_stamps(order) -> dict[str, str]:
+        """Fingerprints of the stages whose inputs are known from the order."""
+        selected = selection(order)
+        stamps = {"greedy": test.fingerprint(variables, variables)}
+        if selected is not None:
+            stamps["exhaustive"] = test.fingerprint(
+                selected, selected, m.min_subset_size, m.alpha
+            )
+            stamps["clusters"] = test.fingerprint(
+                selected,
+                selected,
+                m.min_subset_size,
+                m.alpha,
+                m.hsic_samples,
+                m.hsic_threshold,
+            )
+        if order is not None:
+            stamps["validation"] = test.fingerprint(
+                order, order, schemes, m.validation_n_estimators
+            )
+        return {k: v for k, v in stamps.items() if k in stages}
+
+    # Refuse saved stages of other data or settings before running any test,
+    # using the saved greedy order (once checked) for the stages that need it.
+    saved_order = None
+    greedy_path = run_dir / "greedy.json"
+    if "greedy" in stages and greedy_path.exists():
+        _check_stage(greedy_path, stage_stamps(None)["greedy"])
+        saved_order = [s["excluded"] for s in json.loads(greedy_path.read_text())]
+    for name, stamp in stage_stamps(saved_order).items():
+        _check_stage(run_dir / f"{name}.json", stamp)
 
     full = test([variables])[0]
     summary = {
@@ -794,7 +858,7 @@ def run(cfg: ICPExperimentConfig) -> dict:
         steps = _stage(
             run_dir / "greedy.json",
             lambda: greedy_icp(test, variables),
-            test.fingerprint(variables, variables),
+            stage_stamps(None)["greedy"],
         )
         order = [s["excluded"] for s in steps]
         summary |= {
@@ -804,11 +868,8 @@ def run(cfg: ICPExperimentConfig) -> dict:
         }
         logging.info("Greedy ICP causal set: %s", summary["greedy_causal_set"])
 
-    selected = m.exhaustive_variables
-    if selected is None and order is not None:
-        selected = order[-m.n_exhaustive :]
-    if selected is not None:
-        selected = list(test.key(selected))
+    selected = selection(order)
+    stamps = stage_stamps(order)
 
     if "exhaustive" in stages:
         exhaustive = _stage(
@@ -819,7 +880,7 @@ def run(cfg: ICPExperimentConfig) -> dict:
                     test, subsets_of_size(selected, m.min_subset_size), m.alpha
                 ),
             },
-            test.fingerprint(selected, selected, m.min_subset_size, m.alpha),
+            stamps["exhaustive"],
         )
         summary["exhaustive"] = {
             k: exhaustive[k]
@@ -842,14 +903,7 @@ def run(cfg: ICPExperimentConfig) -> dict:
         clustered = _stage(
             run_dir / "clusters.json",
             clusters_stage,
-            test.fingerprint(
-                selected,
-                selected,
-                m.min_subset_size,
-                m.alpha,
-                m.hsic_samples,
-                m.hsic_threshold,
-            ),
+            stamps["clusters"],
         )
         summary["clusters"] = {
             k: clustered[k]
@@ -857,18 +911,10 @@ def run(cfg: ICPExperimentConfig) -> dict:
         }
 
     if "validation" in stages:
-
-        schemes = {}
-        for scheme in ("event_cv", "spatial_cv"):
-            split = SplitConfig(
-                scheme=scheme, n_folds=cfg.split.n_folds, seed=cfg.split.seed
-            )
-            fold_of = wildfire_folds(index, split)
-            schemes[scheme] = index.wildfire_id.map(fold_of).to_numpy()
         validation = _stage(
             run_dir / "validation.json",
             lambda: validate_ordering(blocks, y, order, schemes, m),
-            test.fingerprint(order, order, schemes, m.validation_n_estimators),
+            stamps["validation"],
         )
         summary["validation"] = {
             scheme: {

@@ -311,11 +311,24 @@ def test_icp_main_variables_and_stages(tmp_path, data_root):
     assert metrics["exhaustive"]["n_tested"] == 4  # 3 pairs and the triple
     assert "clusters" not in metrics and "validation" not in metrics
     assert not (run_dir / "clusters.json").exists()
-    # a saved stage of other variables is refused
+    tests = (run_dir / "icp_tests.jsonl").read_text()
+    # a saved stage of other settings or variables is refused before any test
+    model["min_subset_size"] = 3
+    _write_config(path, data_root, tmp_path / "out", model)
+    with pytest.raises(ValueError, match="exhaustive.json was computed"):
+        icp.main(["--config", str(path)])
+    model["min_subset_size"] = 2
     model["variables"] = ["ch1", "cape", "blh"]
     _write_config(path, data_root, tmp_path / "out", model)
     with pytest.raises(ValueError, match="greedy.json was computed"):
         icp.main(["--config", str(path)])
+    # other forests: no cached test is valid, and none is run before refusing
+    model["variables"] = ["ch1", "cape", "blh", "typeL"]
+    model["n_estimators"] = 4
+    _write_config(path, data_root, tmp_path / "out", model)
+    with pytest.raises(ValueError, match="greedy.json was computed"):
+        icp.main(["--config", str(path)])
+    assert (run_dir / "icp_tests.jsonl").read_text() == tests
 
 
 @pytest.mark.slow
