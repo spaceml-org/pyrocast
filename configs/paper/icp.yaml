@@ -1,0 +1,43 @@
+# ICP study of Diaz Salas-Porras et al. 2022, arXiv:2211.08883, on the 6-hour
+# forecast samples, with the paper's candidate variables, stages and settings.
+# Writes results/paper/icp/; pyrocast-paper-report compares it with the paper.
+# Altitude uses the ETOPO5 0.25 deg grid (see README, Elevation).
+
+experiment_name: icp
+output_dir: results/paper
+mode: forecast
+
+data:
+  root: ${PYROCAST_DATA}
+  index_cache: results/sample_index.csv
+  feature_cache: results/features.pkl
+  countries: [Australia, US, Canada]
+  n_jobs: 16
+  elevation_path: ${PYROCAST_DATA}/Elevation/elev.0.25-deg.nc
+
+split:
+  scheme: event_cv
+  n_folds: 5
+  seed: 0
+
+model:
+  n_jobs: -1
+  # The paper's 28 candidate causes (Table 1 plus wind speeds and altitude).
+  variables: [ch1, ch2, ch3, ch4, ch5, ch6,
+              u10, v10, fg10, blh, cape, cin, z, slhf, sshf, w, u, v, cvh, cvl,
+              r650, r750, r850, uv10, uv250, alt, typeH, typeL]
+  # 4 high and 6 low vegetation type codes: 26 x 11 + 4 + 6 = 296 features.
+  n_type_codes: {typeH: 4, typeL: 6}
+  # Greedy ICP (Figure 2), its validation (Figure 3), exhaustive ICP and ICP on
+  # HSIC clusters (Appendix A.2, Figure 4).
+  stages: [greedy, exhaustive, clusters, validation]
+  n_estimators: 100
+  max_depth: 10
+  class_weight: balanced_subsample
+  alpha: 0.05
+  environment: [longitude, latitude, date]
+  n_exhaustive: 11       # the last 11 variables of the greedy order
+  min_subset_size: 8     # 232 subsets
+  hsic_threshold: 0.25
+  hsic_samples: 100
+  validation_n_estimators: 500

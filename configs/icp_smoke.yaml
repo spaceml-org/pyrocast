@@ -1,0 +1,38 @@
+# Smoke test: first 800 events (4,116 forecast samples from 67 wildfires), a
+# few variables, small forests.
+# Invariant causal prediction: looks for the variables S for which the
+# environment E (wildfire longitude, latitude, date) does not improve a random
+# forest on X_S, i.e. Y _||_ E | X_S. See configs/paper/icp.yaml for the study of
+# Diaz Salas-Porras et al. (2022).
+
+experiment_name: icp_smoke
+output_dir: results
+mode: forecast  # detection | forecast | forecast_oracle
+
+data:
+  root: ${PYROCAST_DATA}
+  index_cache: results/sample_index.csv
+  feature_cache: results/features.pkl
+  n_jobs: 16
+  max_events: 800  # quick check; the first 100 events hold only 2 wildfires
+  # elevation_path: ${PYROCAST_DATA}/Elevation/elev.0.25-deg.nc  # needed for alt
+
+split:
+  scheme: event_cv  # event_cv | spatial_cv (folds by wildfire)
+  n_folds: 3
+  seed: 0
+
+model:
+  # Candidate variables, from pyrocast.icp.icp.ICP_VARIABLES (all 28 if omitted;
+  # add alt with data.elevation_path).
+  variables: [ch6, blh, cape, sshf, r850, v, uv10, typeH]
+  n_type_codes: {typeH: 4}  # most common type codes kept; others keep all
+  stages: [greedy, exhaustive, clusters]  # optional: validation (needs greedy)
+  n_estimators: 20
+  alpha: 0.05
+  environment: [longitude, latitude, date]
+  n_exhaustive: 5      # exhaustive ICP on the last 5 variables of the greedy order
+  min_subset_size: 3
+  hsic_threshold: 0.25
+  hsic_samples: 50
+  n_jobs: -1
