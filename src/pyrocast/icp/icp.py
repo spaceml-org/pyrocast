@@ -21,9 +21,11 @@ study is configs/paper/icp.yaml, and pyrocast.paper compares its results with
 the published ones.
 """
 
+import hashlib
 import itertools
 import json
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -214,10 +216,64 @@ def oof_predictions(
     return prob
 
 
+def fingerprint(*parts) -> str:
+    """
+    SHA-256 of arrays, numbers, strings, lists and dicts, used to tell whether a
+    saved result was computed from the same data and settings.
+
+    Args:
+        *parts: values to hash; numpy arrays are hashed by dtype, shape and
+            contents, dicts by sorted keys
+
+    Returns:
+        hexadecimal digest
+    """
+    h = hashlib.sha256()
+
+    def add(part):
+        if isinstance(part, np.ndarray):
+            a = np.ascontiguousarray(part)
+            h.update(f"array{a.dtype.str}{a.shape}".encode())
+            if a.dtype == object:
+                h.update(json.dumps(a.tolist(), default=str).encode())
+            else:
+                h.update(a.tobytes())
+        elif isinstance(part, dict):
+            h.update(b"{")
+            for k, v in sorted(part.items(), key=lambda kv: str(kv[0])):
+                add(str(k))
+                add(v)
+            h.update(b"}")
+        elif isinstance(part, (list, tuple)):
+            h.update(b"[")
+            for p in part:
+                add(p)
+            h.update(b"]")
+        else:
+            h.update(json.dumps(part, default=str).encode() + b";")
+
+    for part in parts:
+        add(part)
+    return h.hexdigest()
+
+
+def _write_atomic(path: Path, text: str):
+    """Write a file through a temporary file, so it is never left half written."""
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 class ConditionalIndependenceTest:
     """
     Y _||_ E | X_S for subsets S of the candidate variables, with results cached
     in memory and, optionally, in a JSON-lines file so a run can be resumed.
+
+    Each cached result carries the fingerprint of what it was computed from:
+    the feature blocks of its subset, E, y, the folds and the forest settings.
+    Results with another fingerprint are ignored, so changing the data or the
+    settings never reuses stale p-values. A last line cut off by a killed job is
+    dropped.
 
     Args:
         blocks: feature block of each variable, see icp_blocks
@@ -234,11 +290,64 @@ class ConditionalIndependenceTest:
         self.order = {v: i for i, v in enumerate(blocks)}
         self.cache = None if cache is None else Path(cache)
         self.results = {}
+        forest = {
+            "n_estimators": cfg.n_estimators,
+            "max_depth": cfg.max_depth,
+            "class_weight": cfg.class_weight,
+            "random_state": cfg.random_state,
+        }
+        self._base = fingerprint(env, y, folds, forest)
+        self._block_hash = {v: fingerprint(b) for v, b in blocks.items()}
         if self.cache is not None and self.cache.exists():
-            for line in self.cache.read_text().splitlines():
-                record = json.loads(line)
-                if all(v in self.order for v in record["subset"]):
-                    self.results[self.key(record["subset"])] = record
+            self._load_cache()
+
+    def _load_cache(self):
+        text = self.cache.read_text()
+        lines = text.splitlines()
+        records, stale = [], 0
+        for i, line in enumerate(lines):
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                if i < len(lines) - 1:
+                    raise ValueError(
+                        f"{self.cache} line {i + 1} is not valid JSON"
+                    ) from None
+                logging.warning("Dropping a cut-off last line of %s", self.cache)
+                lines = lines[:-1]
+        if lines != text.splitlines() or (text and not text.endswith("\n")):
+            # repair the file so that the next append starts on a new line
+            _write_atomic(self.cache, "".join(line + "\n" for line in lines))
+        for record in records:
+            subset = record["subset"]
+            if not all(v in self.order for v in subset):
+                continue
+            if record.get("fingerprint") != self.fingerprint(subset):
+                stale += 1
+                continue
+            self.results[self.key(subset)] = record
+        if stale:
+            logging.info(
+                "Ignoring %d cached tests of %s computed from other data or "
+                "settings",
+                stale,
+                self.cache,
+            )
+
+    def fingerprint(self, variables, *extra) -> str:
+        """
+        Fingerprint of a result computed from the blocks of some variables, E,
+        y, the folds and the forest settings, plus any extra values.
+
+        Args:
+            variables: variables whose feature blocks are used (order ignored)
+            *extra: other values the result depends on, see fingerprint
+
+        Returns:
+            hexadecimal digest
+        """
+        blocks = [(v, self._block_hash[v]) for v in sorted(variables)]
+        return fingerprint(self._base, blocks, *extra)
 
     def key(self, subset) -> tuple[str, ...]:
         """Canonical (store-ordered) form of a subset."""
@@ -250,7 +359,11 @@ class ConditionalIndependenceTest:
         p_without = oof_predictions(x, self.y, self.folds, n, self.cfg)
         x_env = np.concatenate([x, self.env], axis=1)
         p_with = oof_predictions(x_env, self.y, self.folds, n, self.cfg)
-        return {"subset": list(key), **delong_test(self.y, p_without, p_with)}
+        return {
+            "subset": list(key),
+            "fingerprint": self.fingerprint(key),
+            **delong_test(self.y, p_without, p_with),
+        }
 
     def __call__(self, subsets: list) -> list[dict]:
         """
@@ -455,14 +568,16 @@ def hsic_matrix(
     Args:
         blocks: feature block of each variable
         variables: variables to compare
-        n_samples: samples used
+        n_samples: samples used, at most all of them
         seed: seed for the sample choice
 
     Returns:
         symmetric matrix with NaN on the diagonal
     """
     first = blocks[variables[0]]
-    rows = np.random.default_rng(seed).choice(len(first), n_samples, replace=False)
+    rows = np.random.default_rng(seed).choice(
+        len(first), min(n_samples, len(first)), replace=False
+    )
     scaled = [minmax(blocks[v])[rows] for v in variables]
     m = np.full((len(variables), len(variables)), np.nan)
     for i, j in itertools.combinations(range(len(variables)), 2):
@@ -579,23 +694,38 @@ def validate_ordering(
 # ---------------------------------------------------------------------------
 
 
-def _stage(path: Path, compute):
-    """Load a stage result from path, or compute and save it."""
+def _stage(path: Path, compute, stamp: str):
+    """
+    Load a stage result from path, or compute and save it.
+
+    The fingerprint of the data and settings of the stage is saved next to it
+    (greedy.json -> greedy.fingerprint), and a saved stage with another or no
+    fingerprint is refused. Both files are written atomically, the fingerprint
+    first, so a killed job leaves either a complete stage or none.
+
+    Args:
+        path: JSON file of the stage
+        compute: function computing the stage result
+        stamp: fingerprint of the data and settings of the stage
+
+    Returns:
+        the stage result
+    """
+    stamp_path = path.with_suffix(".fingerprint")
     if path.exists():
+        saved = stamp_path.read_text().strip() if stamp_path.exists() else None
+        if saved != stamp:
+            raise ValueError(
+                f"{path} was computed with other variables, data or ICP settings "
+                f"than this run{' (it has no fingerprint)' if saved is None else ''}"
+                ": use another experiment_name or output_dir, or delete the file"
+            )
         logging.info("Loading %s", path)
         return json.loads(path.read_text())
     result = compute()
-    path.write_text(json.dumps(result, indent=2))
+    _write_atomic(stamp_path, stamp + "\n")
+    _write_atomic(path, json.dumps(result, indent=2))
     return result
-
-
-def _check_saved_variables(path: Path, saved: list[str], expected: list[str]):
-    """Refuse a saved stage computed for other variables than the config's."""
-    if sorted(saved) != sorted(expected):
-        raise ValueError(
-            f"{path} was computed for variables {saved}, not {expected}: "
-            "use another experiment_name or output_dir, or delete the file"
-        )
 
 
 def run(cfg: ICPExperimentConfig) -> dict:
@@ -609,8 +739,10 @@ def run(cfg: ICPExperimentConfig) -> dict:
     - validation: event and spatial CV AUC along the greedy order.
 
     Each stage is saved to the run directory (greedy.json, exhaustive.json,
-    clusters.json, validation.json) and reloaded when the run is repeated; test
-    results are cached in icp_tests.jsonl.
+    clusters.json, validation.json) with the fingerprint of its data and
+    settings, and reloaded when the run is repeated; a saved stage with another
+    fingerprint is refused. Test results are cached in icp_tests.jsonl, and
+    reused only when computed from the same data and settings.
 
     Args:
         cfg: ICP experiment config
@@ -659,10 +791,12 @@ def run(cfg: ICPExperimentConfig) -> dict:
 
     order = None
     if "greedy" in stages:
-        path = run_dir / "greedy.json"
-        steps = _stage(path, lambda: greedy_icp(test, variables))
+        steps = _stage(
+            run_dir / "greedy.json",
+            lambda: greedy_icp(test, variables),
+            test.fingerprint(variables, variables),
+        )
         order = [s["excluded"] for s in steps]
-        _check_saved_variables(path, order, variables)
         summary |= {
             "greedy_order": order,
             "greedy_pvalues": [s["pval_1tail"] for s in steps],
@@ -677,17 +811,16 @@ def run(cfg: ICPExperimentConfig) -> dict:
         selected = list(test.key(selected))
 
     if "exhaustive" in stages:
-        path = run_dir / "exhaustive.json"
         exhaustive = _stage(
-            path,
+            run_dir / "exhaustive.json",
             lambda: {
                 "variables": selected,
                 **exhaustive_icp(
                     test, subsets_of_size(selected, m.min_subset_size), m.alpha
                 ),
             },
+            test.fingerprint(selected, selected, m.min_subset_size, m.alpha),
         )
-        _check_saved_variables(path, exhaustive["variables"], selected)
         summary["exhaustive"] = {
             k: exhaustive[k]
             for k in ("variables", "n_tested", "n_accepted", "intersection")
@@ -706,9 +839,18 @@ def run(cfg: ICPExperimentConfig) -> dict:
                 **exhaustive_icp(test, subsets, m.alpha),
             }
 
-        path = run_dir / "clusters.json"
-        clustered = _stage(path, clusters_stage)
-        _check_saved_variables(path, clustered["variables"], selected)
+        clustered = _stage(
+            run_dir / "clusters.json",
+            clusters_stage,
+            test.fingerprint(
+                selected,
+                selected,
+                m.min_subset_size,
+                m.alpha,
+                m.hsic_samples,
+                m.hsic_threshold,
+            ),
+        )
         summary["clusters"] = {
             k: clustered[k]
             for k in ("variables", "clusters", "n_tested", "n_accepted", "intersection")
@@ -716,17 +858,18 @@ def run(cfg: ICPExperimentConfig) -> dict:
 
     if "validation" in stages:
 
-        def validation_stage():
-            schemes = {}
-            for scheme in ("event_cv", "spatial_cv"):
-                split = SplitConfig(
-                    scheme=scheme, n_folds=cfg.split.n_folds, seed=cfg.split.seed
-                )
-                fold_of = wildfire_folds(index, split)
-                schemes[scheme] = index.wildfire_id.map(fold_of).to_numpy()
-            return validate_ordering(blocks, y, order, schemes, m)
-
-        validation = _stage(run_dir / "validation.json", validation_stage)
+        schemes = {}
+        for scheme in ("event_cv", "spatial_cv"):
+            split = SplitConfig(
+                scheme=scheme, n_folds=cfg.split.n_folds, seed=cfg.split.seed
+            )
+            fold_of = wildfire_folds(index, split)
+            schemes[scheme] = index.wildfire_id.map(fold_of).to_numpy()
+        validation = _stage(
+            run_dir / "validation.json",
+            lambda: validate_ordering(blocks, y, order, schemes, m),
+            test.fingerprint(order, order, schemes, m.validation_n_estimators),
+        )
         summary["validation"] = {
             scheme: {
                 "auc": [v["auc"] for v in validation if v["scheme"] == scheme],

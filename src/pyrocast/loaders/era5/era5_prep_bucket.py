@@ -110,7 +110,7 @@ def create_zarr_structure(
 
     zarr.open_array(
         fs_mapper(data_path),
-        "w",
+        mode="w",
         shape=(timesteps, bands, patch_size, patch_size),
         chunks=(1, 1, patch_size, patch_size),
         dtype=np.float32,
@@ -157,7 +157,7 @@ def gcp_prepare_archive(
         Parallel(n_jobs=n_jobs, verbose=verbose, prefer="threads")(
             [
                 delayed(zarr.open)(
-                    fs.get_mapper(os.path.join(storage_root, event_id)), "a"
+                    fs.get_mapper(os.path.join(storage_root, event_id)), mode="a"
                 )
                 for event_id in event_ids
             ],

@@ -174,6 +174,92 @@ def test_oof_predictions_do_not_use_own_fold():
     )
 
 
+def _ci_data(seed=0):
+    rng = np.random.default_rng(seed)
+    blocks = {v: rng.normal(size=(60, 2)) for v in ("a", "b", "c")}
+    env = rng.normal(size=(60, 1))
+    y = np.tile([0, 1], 30)
+    folds = np.repeat([0, 1, 2], 20)
+    return blocks, env, y, folds
+
+
+class TestTestCache:
+    def test_reused_only_with_same_data_and_settings(self, tmp_path):
+        cache = tmp_path / "icp_tests.jsonl"
+        blocks, env, y, folds = _ci_data()
+        cfg = icp.ICPConfig(n_estimators=3, n_jobs=1)
+        first = icp.ConditionalIndependenceTest(blocks, env, y, folds, cfg, cache)
+        first([["a", "b"], ["c"]])
+        # same inputs, other variable order: every test is reused
+        again = icp.ConditionalIndependenceTest(
+            dict(reversed(blocks.items())), env, y, folds, cfg, cache
+        )
+        assert set(again.results) == {("b", "a"), ("c",)}
+        # other forest settings: nothing is reused
+        other = icp.ICPConfig(n_estimators=4, n_jobs=1)
+        assert not icp.ConditionalIndependenceTest(
+            blocks, env, y, folds, other, cache
+        ).results
+        # other data for one variable: only the tests without it are reused
+        changed = dict(blocks, a=blocks["a"] + 1)
+        test = icp.ConditionalIndependenceTest(changed, env, y, folds, cfg, cache)
+        assert set(test.results) == {("c",)}
+        # other environment or folds: nothing is reused
+        assert not icp.ConditionalIndependenceTest(
+            blocks, env + 1, y, folds, cfg, cache
+        ).results
+        assert not icp.ConditionalIndependenceTest(
+            blocks, env, y, folds[::-1], cfg, cache
+        ).results
+
+    def test_cut_off_last_line_is_dropped(self, tmp_path):
+        cache = tmp_path / "icp_tests.jsonl"
+        blocks, env, y, folds = _ci_data()
+        cfg = icp.ICPConfig(n_estimators=3, n_jobs=1)
+        icp.ConditionalIndependenceTest(blocks, env, y, folds, cfg, cache)(
+            [["a"], ["b"]]
+        )
+        text = cache.read_text()
+        cache.write_text(text[: len(text) - 20])  # killed while writing
+        test = icp.ConditionalIndependenceTest(blocks, env, y, folds, cfg, cache)
+        assert set(test.results) == {("a",)}
+        test([["b"], ["c"]])
+        records = [json.loads(line) for line in cache.read_text().splitlines()]
+        assert [r["subset"] for r in records] == [["a"], ["b"], ["c"]]
+
+    def test_corrupt_middle_line_is_refused(self, tmp_path):
+        cache = tmp_path / "icp_tests.jsonl"
+        cache.write_text('{"subset": ["a"]}\n{"subs\n{"subset": ["b"]}\n')
+        blocks, env, y, folds = _ci_data()
+        cfg = icp.ICPConfig(n_estimators=3, n_jobs=1)
+        with pytest.raises(ValueError, match="line 2"):
+            icp.ConditionalIndependenceTest(blocks, env, y, folds, cfg, cache)
+
+
+def test_stage_checks_fingerprint(tmp_path):
+    path = tmp_path / "greedy.json"
+    assert icp._stage(path, lambda: [1, 2], "abc") == [1, 2]
+    assert (tmp_path / "greedy.fingerprint").read_text().strip() == "abc"
+    assert icp._stage(path, lambda: pytest.fail("recomputed"), "abc") == [1, 2]
+    with pytest.raises(ValueError, match="greedy.json was computed"):
+        icp._stage(path, lambda: [3], "other")
+    # a stage saved before fingerprints existed is refused too
+    (tmp_path / "greedy.fingerprint").unlink()
+    with pytest.raises(ValueError, match="no fingerprint"):
+        icp._stage(path, lambda: [3], "abc")
+    assert not list(tmp_path.glob("*.tmp*"))
+
+
+def test_fingerprint():
+    a = np.arange(6.0)
+    assert icp.fingerprint(a, {"x": 1}) == icp.fingerprint(a.copy(), {"x": 1})
+    assert icp.fingerprint(a) != icp.fingerprint(a.reshape(2, 3))
+    assert icp.fingerprint(a) != icp.fingerprint(a.astype(np.float32))
+    assert icp.fingerprint([1, 2]) != icp.fingerprint([12])
+    ids = np.array(["w1", "w2"], dtype=object)
+    assert icp.fingerprint(ids) == icp.fingerprint(ids.copy())
+
+
 def test_config_stages_and_variables():
     cfg = icp.ICPConfig(stages=["validation", "greedy"])
     assert cfg.stages == ["greedy", "validation"]

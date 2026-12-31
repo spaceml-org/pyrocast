@@ -14,6 +14,30 @@ import xarray as xr
 logger = logging.getLogger(__name__)
 
 
+def crop_lonlats(crop: xr.DataArray, crs) -> tuple[np.ndarray, np.ndarray]:
+    """Longitude and latitude of every pixel of a cropped channel.
+
+    They are computed from the projection coordinates x and y of the crop
+    itself, so they stay aligned with the data after it has been coarsened,
+    interpolated or flipped. The ``area`` attribute of a sliced channel still
+    describes the full disk and cannot be used for this.
+
+    Args:
+        crop (xr.DataArray): cropped channel with 1D ``x`` and ``y``
+            coordinates in metres of the projection
+        crs: projection of x and y, e.g. ``chan_scn.attrs["area"].crs``
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: 2D longitude and latitude grids of shape
+        (len(y), len(x)); pixels off the Earth's disk are inf
+    """
+    from pyproj import Transformer
+
+    xx, yy = np.meshgrid(crop.x.values, crop.y.values)
+    to_lonlat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    return to_lonlat.transform(xx, yy)
+
+
 def get_goes_da(
     dt: datetime,
     lat: float,
@@ -50,7 +74,7 @@ def get_goes_da(
     path = f"noaa-goes{goes_num}/ABI-L1b-RadF/{dt.year:04}/{dt.strftime('%j')}/{dt.hour:02}"
     filename = (
         path
-        + f"/OR_ABI-L1b-RadF-M{scan_mode:01}{channel}_G{goes_num:02}_s{dt.strftime('%Y%j%H')}{dt.minute:1}*"
+        + f"/OR_ABI-L1b-RadF-M{scan_mode:01}{channel}_G{goes_num:02}_s{dt.strftime('%Y%j%H')}{dt.minute:02}*"
     )
 
     the_files = fsspec.open_files("simplecache::s3://" + filename, s3={"anon": True})
@@ -70,19 +94,8 @@ def get_goes_da(
         lat_idx - lat_height : lat_idx + lat_height,
         lon_idx - lon_width : lon_idx + lon_width,
     ]
-    crop_lon, crop_lat = crop_scn.attrs["area"].get_lonlats_dask()
-
-    return (
-        crop_scn,
-        crop_lon[
-            lat_idx - lat_height : lat_idx + lat_height,
-            lon_idx - lon_width : lon_idx + lon_width,
-        ].compute(),
-        crop_lat[
-            lat_idx - lat_height : lat_idx + lat_height,
-            lon_idx - lon_width : lon_idx + lon_width,
-        ].compute(),
-    )
+    crop_lon, crop_lat = crop_lonlats(crop_scn, chan_scn.attrs["area"].crs)
+    return crop_scn, crop_lon, crop_lat
 
 
 def get_hima_da(
@@ -201,16 +214,5 @@ def get_hima_da(
             lon_idx - lon_width : lon_idx + lon_width,
         ]
 
-    crop_lon, crop_lat = crop_scn.attrs["area"].get_lonlats_dask()
-
-    return (
-        crop_scn,
-        crop_lon[
-            lat_idx - lat_height : lat_idx + lat_height,
-            lon_idx - lon_width : lon_idx + lon_width,
-        ].compute(),
-        crop_lat[
-            lat_idx - lat_height : lat_idx + lat_height,
-            lon_idx - lon_width : lon_idx + lon_width,
-        ].compute(),
-    )
+    crop_lon, crop_lat = crop_lonlats(crop_scn, chan_scn.attrs["area"].crs)
+    return crop_scn, crop_lon, crop_lat

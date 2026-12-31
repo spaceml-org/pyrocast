@@ -522,7 +522,10 @@ def get_sample_index(cfg: DataConfig, mode: Mode) -> pd.DataFrame:
         everything = {"max_events": None, "countries": None}
         hourly = build_hourly_flags(cfg.model_copy(update=everything))
         cache.parent.mkdir(parents=True, exist_ok=True)
-        hourly.to_csv(cache, index=False)
+        # Write then rename, so that a concurrent run never reads a partial file
+        tmp = cache.with_suffix(f".tmp{os.getpid()}")
+        hourly.to_csv(tmp, index=False)
+        os.replace(tmp, cache)
     return _samples(hourly, cfg, mode)
 
 
