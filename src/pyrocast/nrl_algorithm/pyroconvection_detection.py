@@ -1,28 +1,35 @@
-import zarr
-import numpy as np
-from gcsfs import GCSFileSystem
-import os
 import copy
-import pandas as pd
-from pysolar.solar import get_altitude
-from datetime import datetime, timedelta, timezone
 import logging
+import os
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+import zarr
+from gcsfs import GCSFileSystem
+from pysolar.solar import get_altitude
 
 
 def pyro_detection(
-    dataset_cubes: np.array, datetime_list: list, lat: float, lon: float
-) -> tuple:
+    dataset_cubes: np.ndarray,
+    datetime_list: Sequence[datetime],
+    lat: float,
+    lon: float,
+) -> tuple[np.ndarray, list[np.ndarray]]:
     """
     Returns PyroCb flag binary flags and masks for N timestamps.
 
     Args:
-        dataset_cubes (np.array):  N x 6 x 200 x 200
-        datetime_list (list):
+        dataset_cubes (np.ndarray): brightness temperatures, N x 6 x 200 x 200
+        datetime_list (Sequence[datetime]): time of each of the N cubes (UTC)
         lat (float): coordinate in °N
         lon (float): coordinate in °E
 
     Returns:
-        tuple: _description_
+        tuple[np.ndarray, list[np.ndarray]]: an N x 5 boolean array of which
+        tests each timestamp passed, and for each timestamp a 3 x 200 x 200
+        boolean mask of the pixels passing the last 3 tests
     """
 
     # Set of flags that tests if there are any pixels in the data that pass each of the 5 tests below
@@ -106,14 +113,14 @@ def pyro_detection(
     return pyrocb_flag, pyrocb_flag_mask
 
 
-def get_full_flag(flag_array):
+def get_full_flag(flag_array: np.ndarray) -> int:
     """Convert a boolean flag array into a single integer state.
 
     Scans the flag array in reverse and returns the index of the first True
     value (relative to the end). Returns 0 if no flags are set.
 
     Args:
-        flag_array: 1-D boolean array of NRL detection flags
+        flag_array (np.ndarray): 1-D boolean array of NRL detection flags
 
     Returns:
         int: 0 if no flags set, otherwise (len - 1 - first_true_from_end)
@@ -124,7 +131,12 @@ def get_full_flag(flag_array):
     return len(flag_array) - 1 - idx[0]
 
 
-def output_zarr(pyrocb_flag, pyrocb_flag_mask, datetime_list, event_id):
+def output_zarr(
+    pyrocb_flag: np.ndarray,
+    pyrocb_flag_mask: list[np.ndarray],
+    datetime_list: Sequence[datetime],
+    event_id: str | int,
+) -> None:
 
     save_dir = str(event_id) + "/"
 
@@ -161,7 +173,9 @@ def output_zarr(pyrocb_flag, pyrocb_flag_mask, datetime_list, event_id):
     os.system(del_command)
 
 
-def create_datetime_list(date, frequency=10.0):
+def create_datetime_list(
+    date: np.datetime64, frequency: float = 10.0
+) -> tuple[list[datetime], np.ndarray]:
     """List of datetimes for a given day and frequency."""
 
     # Convert to datetime object
@@ -186,7 +200,7 @@ def create_datetime_list(date, frequency=10.0):
     return datetime_list, time_vector
 
 
-def datetime_to_sza(lat, lon, dt):
+def datetime_to_sza(lat: float, lon: float, dt: datetime) -> float:
     dobj = dt.replace(tzinfo=timezone.utc)
     sza = float(90) - get_altitude(lat, lon, dobj)
     return sza

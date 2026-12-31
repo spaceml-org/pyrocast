@@ -2,27 +2,41 @@
 # 1. Prepare the bucket with the zarr file by running this script
 # 2. Run the loop to crop, reproject and save the data in 'era5_processing.py'
 
-from gcsfs import GCSFileSystem
 import contextlib
-import joblib
-from joblib import delayed
-from joblib import Parallel
-import fsspec
-import zarr
-import numpy as np
-
-import pickle5
 import os
+import pickle
+from collections.abc import Callable, Iterator, MutableMapping, Sequence
+
+import fsspec
+import joblib
+import numpy as np
+import zarr
+from gcsfs import GCSFileSystem
+from joblib import Parallel, delayed
+import pandas as pd
 from tqdm import tqdm
 
-import fsspec
-import pandas as pd
-from utils.sql_utils import *
+from pyrocast.utils.sql_utils import blowUpWildfires
 
 
-def prepare_zarr(bucket, outdir, df, num_days, num_bands, freq_smpl):
-    # df : the dataframe with the wildfires
+def prepare_zarr(
+    bucket: str,
+    outdir: str,
+    df: pd.DataFrame,
+    num_days: int,
+    num_bands: int,
+    freq_smpl: int,
+) -> None:
+    """Create an empty zarr array in the bucket for each wildfire piece.
 
+    Args:
+        bucket (str): name of the GCS bucket
+        outdir (str): folder in the bucket to create the archive in
+        df (pd.DataFrame): wildfire pieces, with a ``wildfire_piece_id`` column
+        num_days (int): number of days covered by each wildfire piece
+        num_bands (int): number of bands (variables) to store per timestep
+        freq_smpl (int): sampling interval in minutes
+    """
     wildfirepieces = df["wildfire_piece_id"]
     event_ids = wildfirepieces.values.tolist()
     OUTPUT_DIR = "gs://{}/{}/".format(bucket, outdir)
@@ -33,14 +47,24 @@ def prepare_zarr(bucket, outdir, df, num_days, num_bands, freq_smpl):
         n_jobs=-1,
         verbose=0,
         patch_size=200,
-        timesteps=(60 / freq_smpl) * 24 * num_days,
+        timesteps=int((60 / freq_smpl) * 24 * num_days),
         bands=num_bands,
     )
 
 
 @contextlib.contextmanager
-def tqdm_joblib(tqdm_object):
-    """Context manager to patch joblib to report into tqdm progress bar given as argument"""
+def tqdm_joblib(tqdm_object: tqdm) -> Iterator[tqdm]:
+    """Patch joblib so that it reports progress to the given tqdm progress bar.
+
+    joblib's batch completion callback is restored, and the progress bar
+    closed, on exit.
+
+    Args:
+        tqdm_object (tqdm): progress bar to update as joblib batches complete
+
+    Yields:
+        tqdm: the same progress bar
+    """
 
     class TqdmBatchCompletionCallback(joblib.parallel.BatchCompletionCallBack):
         def __init__(self, *args, **kwargs):
@@ -60,20 +84,28 @@ def tqdm_joblib(tqdm_object):
 
 
 def create_zarr_structure(
-    fs_mapper, storage_root, event_id, timesteps=12 * 24 * 2, patch_size=200, bands=6
-):
-    """
+    fs_mapper: Callable[[str], MutableMapping],
+    storage_root: str,
+    event_id: str,
+    timesteps: int = 12 * 24 * 2,
+    patch_size: int = 200,
+    bands: int = 6,
+) -> None:
+    """Create an empty float32 zarr array for one wildfire event.
 
-    :param str storage_path: The path to the zarr array
-    :param str event_id: The name of the wildfire id
-    :param int timesteps: The number of timesteps each event will contain
-    :param int patch_size: The image size (assumed x=y)
-    :param int bands: The number of bands to store
-    :return:
-    """
-    import xarray as xr
-    import dask.array
+    The array is written to ``<storage_root>/<event_id>/data`` with shape
+    ``(timesteps, bands, patch_size, patch_size)`` and one chunk per
+    timestep and band. Any existing array at that path is overwritten.
 
+    Args:
+        fs_mapper (Callable[[str], MutableMapping]): maps a path to a zarr
+            store, e.g. ``GCSFileSystem.get_mapper``
+        storage_root (str): root path of the zarr archive
+        event_id (str): wildfire piece id
+        timesteps (int): number of timesteps each event will contain
+        patch_size (int): image size in pixels (assumed square)
+        bands (int): number of bands to store
+    """
     data_path = os.path.join(storage_root, event_id, "data")
 
     zarr.open_array(
@@ -86,22 +118,35 @@ def create_zarr_structure(
 
 
 def gcp_prepare_archive(
-    event_ids,
+    event_ids: Sequence[str],
     storage_root: str,
     n_jobs: int = -1,
     verbose: int = 0,
-    patch_size=200,
-    timesteps=12 * 24 * 2,
-    bands=20,
+    patch_size: int = 200,
+    timesteps: int = 12 * 24 * 2,
+    bands: int = 20,
     **kwargs,
 ) -> bool:
+    """Build the zarr archive on GCS: one empty array per wildfire event.
 
+    Args:
+        event_ids (Sequence[str]): wildfire piece ids, one array each
+        storage_root (str): GCS path of the archive, e.g. ``gs://bucket/dir/``
+        n_jobs (int): number of joblib threads; -1 uses all CPUs
+        verbose (int): joblib verbosity
+        patch_size (int): image size in pixels (assumed square)
+        timesteps (int): number of timesteps each event will contain
+        bands (int): number of bands to store
+        **kwargs: ignored
+
+    Returns:
+        bool: True once all arrays are created
+    """
     fs = GCSFileSystem()
 
-    # FIXME - I don't know what this loop is doing, it looks like it's just calling zarr.open on all the files
-    #   but I don't know why it would need to do that - the next code block will deal with this?
-    # This creates the zarr directories (I think in SatExtractor/preparer they also had some logic to check whether it should overwrite or not?)
-
+    # Create a zarr group at each event's root, so that a single wildfire event
+    # can be opened with zarr.open(<storage_root>/<event_id>) and its "data"
+    # array found inside it.
     print(len(event_ids))
     with tqdm_joblib(
         tqdm(
@@ -140,14 +185,15 @@ def gcp_prepare_archive(
     return True
 
 
-if __name__ in "__main__":
+if __name__ == "__main__":
 
     fs = fsspec.filesystem("gs")
-    conn = fs.open("eu-aerosols-dev-features/wildfires_to_extract/wildfires.pkl")
-    # wildfires = pd.read_csv(wildfires)
-    wildfires = pickle5.load(conn)  # open( wildfires, "rb" )
+    with fs.open(
+        "eu-aerosols-dev-features/wildfires_to_extract/wildfires.pkl", "rb"
+    ) as f:
+        wildfires = pickle.load(f)
 
-    # transform into a wildfire piece dataframew with one chunk of time (1 day), location
+    # transform into a wildfire piece dataframe with one chunk of time (1 day), location
     num_days = 1  # size of pieces
     wildfire_pieces = blowUpWildfires(wildfires, num_days)
     print("number of wildfire pieces: ", wildfire_pieces.shape)

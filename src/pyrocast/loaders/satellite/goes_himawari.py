@@ -1,34 +1,47 @@
 """
-GOES satellite data loading and cropping.
+GOES and Himawari satellite data loading and cropping.
 
-Loads GOES-16/17 ABI L1b data from AWS S3 via Satpy,
+Loads GOES-16/17 ABI L1b and Himawari-8/9 AHI L1b data from AWS S3 via Satpy,
 crops to a region of interest, and returns xarray DataArrays.
 """
 
 import logging
+from datetime import datetime
+
 import numpy as np
+import xarray as xr
 
 logger = logging.getLogger(__name__)
 
 
 def get_goes_da(
-    dt, lat, lon, channel, lat_height=100, lon_width=100, goes_num=16, scan_mode=3
-):
-    """
-    Load a cropped GOES ABI channel from AWS S3.
+    dt: datetime,
+    lat: float,
+    lon: float,
+    channel: str,
+    lat_height: int = 100,
+    lon_width: int = 100,
+    goes_num: int = 16,
+    scan_mode: int = 3,
+) -> tuple[xr.DataArray, np.ndarray, np.ndarray]:
+    """Load a cropped GOES ABI full-disk channel from AWS S3.
 
     Args:
-        dt: datetime to retrieve
-        lat: central latitude of region-of-interest
-        lon: central longitude of region-of-interest
-        channel: channel name, e.g. 'C01', 'C02', ..., 'C16'
-        lat_height: half-height of crop in pixels
-        lon_width: half-width of crop in pixels
-        goes_num: GOES satellite number (16 or 17)
-        scan_mode: ABI scan mode (3 or 6)
+        dt (datetime): datetime of the scan to retrieve
+        lat (float): central latitude of the region of interest
+        lon (float): central longitude of the region of interest
+        channel (str): channel name, e.g. ``'C01'``, ``'C02'``, ..., ``'C16'``
+        lat_height (int): half-height of the crop in pixels
+        lon_width (int): half-width of the crop in pixels
+        goes_num (int): GOES satellite number (16 or 17)
+        scan_mode (int): ABI scan mode (3 or 6)
 
     Returns:
-        tuple of (crop_scn, crop_lon, crop_lat) as xarray/numpy arrays
+        tuple[xr.DataArray, np.ndarray, np.ndarray]: the cropped channel, and
+        its 2D longitude and latitude grids
+
+    Raises:
+        ValueError: if no files are found on S3 for this time and channel
     """
     from satpy import Scene
     from satpy.readers import FSFile
@@ -73,25 +86,40 @@ def get_goes_da(
 
 
 def get_hima_da(
-    dt, lat, lon, channel, px_dim=200, hima_num=8, cache_path="/tmp/himawari_cache"
-):
-    """
-    Load a cropped Himawari AHI channel from AWS S3.
+    dt: datetime,
+    lat: float,
+    lon: float,
+    channel: str,
+    px_dim: int = 200,
+    hima_num: int = 8,
+    cache_path: str = "/tmp/himawari_cache",
+) -> tuple[xr.DataArray, np.ndarray, np.ndarray]:
+    """Load a cropped Himawari AHI full-disk channel from AWS S3.
 
-    Downloads segment files to a local cache, reads with Satpy,
-    handles resolution differences between channels, and crops.
+    Downloads the segment files to a local cache, reads them with Satpy and
+    crops them. The 0.5 km channel (B03) is coarsened to 1 km and the 2 km
+    channels (B07, B14, B16) are interpolated to 1 km, so every channel
+    gives a crop on the same 1 km grid. The cache folder is emptied before
+    downloading and again after loading.
 
     Args:
-        dt: datetime to retrieve
-        lat: central latitude of region-of-interest
-        lon: central longitude of region-of-interest
-        channel: channel name, e.g. 'B01', 'B03', 'B07', 'B14', 'B16'
-        px_dim: height and width of crop in pixels
-        hima_num: Himawari satellite number (8 or 9)
-        cache_path: local directory for temporary file downloads
+        dt (datetime): datetime of the scan to retrieve
+        lat (float): central latitude of the region of interest
+        lon (float): central longitude of the region of interest
+        channel (str): channel name: one of ``'B01'``, ``'B02'``, ``'B03'``,
+            ``'B04'``, ``'B07'``, ``'B14'``, ``'B16'``
+        px_dim (int): height and width of the crop in pixels
+        hima_num (int): Himawari satellite number (8 or 9)
+        cache_path (str): local directory for temporary file downloads;
+            everything in it is deleted
 
     Returns:
-        tuple of (crop_scn, crop_lon, crop_lat) as xarray/numpy arrays
+        tuple[xr.DataArray, np.ndarray, np.ndarray]: the cropped channel, and
+        its 2D longitude and latitude grids
+
+    Raises:
+        KeyError: if ``channel`` is not one of the supported channels
+        ValueError: if no files are found on S3 for this time and channel
     """
     import s3fs
     import glob

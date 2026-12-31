@@ -4,30 +4,44 @@ Zarr storage utilities for satellite data patches.
 Stores cropped satellite patches into pre-allocated zarr arrays on GCS.
 """
 
-import os
 import logging
-import numpy as np
-import zarr
+import os
+from collections.abc import Callable, MutableMapping
 from datetime import datetime, timezone
+
+import numpy as np
+import xarray as xr
+import zarr
 
 logger = logging.getLogger(__name__)
 
 
 def store_patch(
-    fs_mapper, patch, patchlon, patchlat, storage_path, event_id, band_idx, dt_idx
-):
-    """
-    Store a satellite patch into a pre-allocated zarr array.
+    fs_mapper: Callable[[str], MutableMapping],
+    patch: xr.DataArray,
+    patchlon: np.ndarray,
+    patchlat: np.ndarray,
+    storage_path: str,
+    event_id: str,
+    band_idx: int,
+    dt_idx: int,
+) -> None:
+    """Store a satellite patch into a pre-allocated zarr array.
+
+    The patch is written to ``<storage_path>/<event_id>/data`` at
+    ``[dt_idx, band_idx]``. When ``band_idx`` is 0, the longitudes and
+    latitudes are also written to bands 18 and 19 of the same timestep.
 
     Args:
-        fs_mapper: filesystem mapper (e.g. gcsfs.GCSFileSystem().get_mapper)
-        patch: xarray DataArray with the satellite data
-        patchlon: longitude array for the patch
-        patchlat: latitude array for the patch
-        storage_path: root storage path
-        event_id: wildfire event identifier
-        band_idx: spectral band index
-        dt_idx: datetime index
+        fs_mapper (Callable[[str], MutableMapping]): maps a path to a zarr
+            store, e.g. ``gcsfs.GCSFileSystem().get_mapper``
+        patch (xr.DataArray): satellite data for one band and timestep
+        patchlon (np.ndarray): 2D longitude grid of the patch
+        patchlat (np.ndarray): 2D latitude grid of the patch
+        storage_path (str): root path of the zarr archive
+        event_id (str): wildfire event identifier
+        band_idx (int): spectral band index
+        dt_idx (int): timestep index
     """
     data_path = os.path.join(storage_path, event_id, "data")
     arr = zarr.open_array(store=fs_mapper(data_path), dtype=np.float32)
@@ -40,14 +54,14 @@ def store_patch(
         arr[dt_idx, 19, :, :] = patchlat
 
 
-def format_sql_date(dt_str):
+def format_sql_date(dt_str: str) -> datetime:
     """Parse a SQL-formatted datetime string into a timezone-aware datetime.
 
     Args:
-        dt_str: string like '2019-01-15 12:30:00'
+        dt_str (str): datetime string like ``'2019-01-15 12:30:00'``
 
     Returns:
-        datetime with UTC timezone
+        datetime: the parsed datetime, in UTC
     """
     parts = dt_str.split(" ")
     date_parts = parts[0].split("-")

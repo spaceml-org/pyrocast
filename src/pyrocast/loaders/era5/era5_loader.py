@@ -1,10 +1,12 @@
-# These script requires the use of Copernicus Data Store API
-#  1. Download the python library using 'pip install cdsapi'
-#  2. Register yourself on the Copernicus Data Store
-#  3. Set up the key following the instructions on the website
-#
-#
+"""
+Download ERA5 data from the Copernicus Climate Data Store (CDS) and copy it
+to the Google Cloud Storage bucket.
 
+This script requires the CDS API:
+ 1. Install the python library with 'pip install cdsapi'
+ 2. Register on the Copernicus Climate Data Store
+ 3. Set up the API key following the instructions on the website
+"""
 
 import cdsapi
 from os import system
@@ -128,27 +130,32 @@ fuel_variables = [
 
 
 def download_pressure_variables(
-    years: list,
-    months: list,
-    days: list,
-    times: list,
-    areas: list,
-    area_dict: dict,
-    pressure_variables: list,
-    pressure_dict: dict,
-):
-    """
-    Download pressure variables and copies data to Google Cloud Storage Bucket.
+    years: list[str],
+    months: list[str],
+    days: list[str],
+    times: list[str],
+    areas: list[str],
+    area_dict: dict[str, list[float]],
+    pressure_variables: list[str],
+    pressure_dict: dict[str, str | list[str]],
+) -> None:
+    """Download ERA5 pressure-level variables and copy them to the GCS bucket.
+
+    One file per year, variable and area, named ``<variable>_<year>.nc``, is
+    copied to ``gs://eu-aerosols-landing/ERA5/raw_data/<area>/`` and then
+    deleted locally.
 
     Args:
-        years (list): list of years (strings) to download
-        months (list): list of months (strings) to download
-        days (list): list of days (strings) to download
-        times (list): list of times (strings) to download
-        areas (list): list of areas to dowload
-        area_dict (dict): dictionnary defining area extents using lat/lon coordinates
-        pressure_variables (list): list of pressure variables to dowload
-        pressure_dict (dict): dictionnary defining pressure levels to download for each pressure variable
+        years (list[str]): years to download, e.g. ``["2019"]``
+        months (list[str]): months to download, e.g. ``["01", "02"]``
+        days (list[str]): days of the month to download, e.g. ``["01", "02"]``
+        times (list[str]): hours to download, e.g. ``["00:00", "01:00"]``
+        areas (list[str]): names of the areas to download; keys of ``area_dict``
+        area_dict (dict[str, list[float]]): extent of each area as
+            ``[north, west, south, east]`` in degrees
+        pressure_variables (list[str]): pressure-level variables to download
+        pressure_dict (dict[str, str | list[str]]): pressure level(s) in hPa
+            to download for each variable
     """
 
     for y in years:
@@ -187,25 +194,29 @@ def download_pressure_variables(
 
 
 def download_single_lvl_variables(
-    years: list,
-    months: list,
-    days: list,
-    times: list,
-    areas: list,
-    area_dict: dict,
-    single_lvl_variables: list,
-):
-    """
-    Download single level variables and copies data to Google Cloud Storage Bucket.
+    years: list[str],
+    months: list[str],
+    days: list[str],
+    times: list[str],
+    areas: list[str],
+    area_dict: dict[str, list[float]],
+    single_lvl_variables: list[str],
+) -> None:
+    """Download ERA5 single-level variables and copy them to the GCS bucket.
+
+    One file per year, variable and area, named ``<variable>_<year>.nc``, is
+    copied to ``gs://eu-aerosols-landing/ERA5/raw_data/<area>/`` and then
+    deleted locally.
 
     Args:
-        years (list): list of years (strings) to download
-        months (list): list of months (strings) to download
-        days (list): list of days (strings) to download
-        times (list): list of times (strings) to download
-        areas (list): list of areas to download
-        area_dict (dict): dictionnary defining area extents using lat/lon coordinates
-        single_lvl_variables (list): list of single level variables to download
+        years (list[str]): years to download, e.g. ``["2019"]``
+        months (list[str]): months to download, e.g. ``["01", "02"]``
+        days (list[str]): days of the month to download, e.g. ``["01", "02"]``
+        times (list[str]): hours to download, e.g. ``["00:00", "01:00"]``
+        areas (list[str]): names of the areas to download; keys of ``area_dict``
+        area_dict (dict[str, list[float]]): extent of each area as
+            ``[north, west, south, east]`` in degrees
+        single_lvl_variables (list[str]): single-level variables to download
     """
     for y in years:
         for v in single_lvl_variables:
@@ -243,25 +254,29 @@ def download_single_lvl_variables(
 
 
 def download_fuel_variables(
-    years: list,
-    months: list,
-    days: list,
-    times: list,
-    areas: list,
-    area_dict: dict,
-    fuel_variables: list,
-):
-    """
-    Download single level variables and copies data to Google Cloud Storage Bucket.
+    years: list[str],
+    months: list[str],
+    days: list[str],
+    times: list[str],
+    areas: list[str],
+    area_dict: dict[str, list[float]],
+    fuel_variables: list[str],
+) -> None:
+    """Download the ERA5 vegetation (fuel) variables and copy them to the GCS bucket.
+
+    All fuel variables go into one file per year and area, named
+    ``fuel_<year>.nc``, which is copied to
+    ``gs://eu-aerosols-landing/ERA5/raw_data/<area>/`` and then deleted locally.
 
     Args:
-        years (list): list of years (strings) to download
-        months (list): list of months (strings) to download
-        days (list): list of days (strings) to download
-        times (list): list of times (strings) to download
-        areas (list): list of areas to download
-        area_dict (dict): dictionnary defining area extents using lat/lon coordinates
-        single_lvl_variables (list): list of single level variables to download
+        years (list[str]): years to download, e.g. ``["2019"]``
+        months (list[str]): months to download, e.g. ``["01", "02"]``
+        days (list[str]): days of the month to download, e.g. ``["01", "02"]``
+        times (list[str]): hours to download, e.g. ``["00:00", "01:00"]``
+        areas (list[str]): names of the areas to download; keys of ``area_dict``
+        area_dict (dict[str, list[float]]): extent of each area as
+            ``[north, west, south, east]`` in degrees
+        fuel_variables (list[str]): vegetation variables to download
     """
     for y in years:
         for a in areas:

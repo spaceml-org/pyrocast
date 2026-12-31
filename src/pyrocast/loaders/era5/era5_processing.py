@@ -4,43 +4,63 @@
 
 
 import os
-import zarr
-import fsspec
-import pickle5
-
-import xarray as xr
-import numpy as np
-
-from tqdm import tqdm
-from gcsfs import GCSFileSystem
-from google.cloud import bigquery
-from google.cloud import storage
+from collections.abc import Callable, MutableMapping
 from datetime import datetime, timedelta
-from utils.sql_utils import *
+
+import numpy as np
+import xarray as xr
+import zarr
+from gcsfs import GCSFileSystem
+from google.cloud import bigquery, storage
+from tqdm import tqdm
+
+# ERA5 variables to crop for each event
+VARIABLE_LIST = [
+    "10m_u_component_of_wind",
+    "10m_v_component_of_wind",
+    "10m_wind_gust_since_previous_post_processing",
+    "boundary_layer_height",
+    "convective_available_potential_energy",
+    "convective_inhibition",
+    "geopotential",
+    "surface_latent_heat_flux",
+    "surface_sensible_heat_flux",
+    "relative_humidity",
+    "vertical_velocity",
+    "u_component_of_wind",
+    "v_component_of_wind",
+    "fuel",
+]
 
 
-def load_era5_files(time: datetime, lon: float, variable: str) -> xr.DataArray:
-    """Load files of interests from wildfire datetimes, returns filename list.
+def load_era5_files(time: datetime, lon: np.ndarray, variable: str) -> xr.Dataset:
+    """Load the ERA5 data for one variable over the 24 hours from the event time.
+
+    Downloads the yearly ERA5 file from GCS into ``data/<region>/`` if it is not
+    already there.
 
     Args:
         time (datetime): wildfire event datetime
-        lon (float): longitude of event
+        lon (np.ndarray): 2D longitude grid of the event patch; its sign picks
+            the region (positive: Australia, negative: North America)
         variable (str): variable to load
 
     Returns:
-        xr.DataArray: _description_
+        xr.Dataset: the variable from ``time`` to ``time + 23h``
     """
 
     year = str(time.year)
 
     if lon[0, 0] > 0:
         a = "australia"
-    if lon[0, 0] < 0:
+    elif lon[0, 0] < 0:
         a = "north_america"
+    else:
+        raise ValueError("Cannot pick a region for longitude 0")
 
     filename = variable + "_" + year + ".nc"
 
-    if os.path.exists("data/" + a + "/" + filename) == False:
+    if not os.path.exists("data/" + a + "/" + filename):
         raw_dir = "gs://eu-aerosols-landing/ERA5/raw_data/"
         raw_filepath = raw_dir + a + "/" + filename
         print("downloading: ", raw_filepath)
@@ -53,7 +73,21 @@ def load_era5_files(time: datetime, lon: float, variable: str) -> xr.DataArray:
     return da2
 
 
-def save_zarr(event_id, arr, storage_path):
+def save_zarr(
+    fs_mapper: Callable[[str], MutableMapping],
+    event_id: str,
+    arr: np.ndarray,
+    storage_path: str,
+) -> None:
+    """Write an event's ERA5 data into the zarr array prepared by era5_prep_bucket.py.
+
+    Args:
+        fs_mapper (Callable[[str], MutableMapping]): maps a path to a zarr
+            store, e.g. ``GCSFileSystem.get_mapper``
+        event_id (str): wildfire piece id
+        arr (np.ndarray): data with shape (timesteps, bands, x, y)
+        storage_path (str): root path of the zarr archive
+    """
     data_path = os.path.join(storage_path, event_id, "data")
     empty_arr = zarr.open_array(
         store=fs_mapper(data_path),
@@ -62,8 +96,14 @@ def save_zarr(event_id, arr, storage_path):
     empty_arr[:, :, :, :] = arr
 
 
-def create_query():
-    """Load fires sql table"""
+def create_query() -> str:
+    """Build the BigQuery query that lists the wildfire pieces.
+
+    Returns:
+        str: SQL selecting the rows of ``eu-aerosols.pyrocb.fires`` with
+        ``piece_id > 0``, sorted by pyroCb id, piece id, date index, band
+        and status
+    """
     query = """
     SELECT
         pyrocb_id,
@@ -96,132 +136,121 @@ def create_query():
     return query + clause + sort_clause
 
 
-# LOOP
+def main() -> list[str]:
+    """Crop and reproject ERA5 onto each wildfire piece's patch and save it.
 
-# Define directories to load and save data
-fs = GCSFileSystem()
-fs_mapper = fs.get_mapper
-bucket = "eu-aerosols-landing"
-indir = "WildFireSubevents"  # 'WildFireDataFlow'
-download_root = "gs://{}/{}/".format(bucket, indir)
-output_dir = "ERA5/crop_data"
-storage_path = "gs://{}/{}/".format(bucket, output_dir)
+    Events whose output already exists in the bucket are skipped.
 
-# Create event list
-query = create_query()
-bqclient = bigquery.Client()
+    Returns:
+        list[str]: ids of the events that failed
+    """
+    # Define directories to load and save data
+    fs = GCSFileSystem()
+    bucket = "eu-aerosols-landing"
+    indir = "WildFireSubevents"  # 'WildFireDataFlow'
+    download_root = "gs://{}/{}/".format(bucket, indir)
+    output_dir = "ERA5/crop_data"
+    storage_path = "gs://{}/{}/".format(bucket, output_dir)
 
-event_df = (
-    bqclient.query(query)
-    .result()
-    .to_dataframe(
-        # Optionally, explicitly request to use the BigQuery Storage API. As of
-        # google-cloud-bigquery version 1.26.0 and above, the BigQuery Storage
-        # API is used by default.
-        create_bqstorage_client=True,
+    # Create event list
+    bqclient = bigquery.Client()
+    event_df = (
+        bqclient.query(create_query())
+        .result()
+        .to_dataframe(
+            # Optionally, explicitly request to use the BigQuery Storage API. As of
+            # google-cloud-bigquery version 1.26.0 and above, the BigQuery Storage
+            # API is used by default.
+            create_bqstorage_client=True,
+        )
     )
-)
 
-# Only keep wildfire events that were succesfully dowloaded
-event_df2 = event_df[event_df["status"] == "success"].drop_duplicates(
-    "wildfire_piece_id"
-)
+    # Only keep wildfire events that were successfully downloaded
+    event_df2 = event_df[event_df["status"] == "success"].drop_duplicates(
+        "wildfire_piece_id"
+    )
 
-# Make event lists
-event_list = event_df2["wildfire_piece_id"].values.tolist()
-date_list = event_df2["snapshot"].tolist()
+    # Make event lists
+    event_list = event_df2["wildfire_piece_id"].values.tolist()
+    date_list = event_df2["snapshot"].tolist()
 
-# Variable list
-variable_list = [
-    "10m_u_component_of_wind",
-    "10m_v_component_of_wind",
-    "10m_wind_gust_since_previous_post_processing",
-    "boundary_layer_height",
-    "convective_available_potential_energy",
-    "convective_inhibition",
-    "geopotential",
-    "surface_latent_heat_flux",
-    "surface_sensible_heat_flux",
-    "relative_humidity",
-    "vertical_velocity",
-    "u_component_of_wind",
-    "v_component_of_wind",
-    "fuel",
-]
-
-# Loop over events
-fail_list = []
-
-for i in tqdm(range(len(event_list))):
-
-    event_id = event_list[i]
-    date_str = str(date_list[i])
-
-    # check if cropped ERA5 file already exists
-    name = os.path.join(output_dir, event_id, "data/0.0.0.0")
     storage_client = storage.Client()
     bucket_dir = storage_client.bucket(bucket)
-    stats = storage.Blob(bucket=bucket_dir, name=name).exists(storage_client)
 
-    if stats == False:
+    # Loop over events
+    fail_list = []
 
-        # load zarray file
-        data_path = os.path.join(download_root, event_id, "data")
-        za = zarr.load(fs.get_mapper(data_path))
+    for event_id, snapshot in tqdm(zip(event_list, date_list), total=len(event_list)):
+
+        # skip if cropped ERA5 file already exists
+        name = os.path.join(output_dir, event_id, "data/0.0.0.0")
+        if storage.Blob(bucket=bucket_dir, name=name).exists(storage_client):
+            continue
 
         try:
+            # load zarray file
+            data_path = os.path.join(download_root, event_id, "data")
+            za = zarr.load(fs.get_mapper(data_path))
+
             # check which hours indices have lat, lon info
-            for i in range(24):
-                if np.any(za[i, 19] != 0):
-                    lat = za[i, 19]
-                if np.any(za[i, 18] != 0):
-                    lon = za[i, 18]
+            lat = None
+            lon = None
+            for hour in range(24):
+                if np.any(za[hour, 19] != 0):
+                    lat = za[hour, 19]
+                if np.any(za[hour, 18] != 0):
+                    lon = za[hour, 18]
 
-            if lat is not None:
-                if lon is not None:
+            if lat is None or lon is None:
+                print(f"{event_id}: no lat/lon found, skipping")
+                fail_list.append(event_id)
+                continue
 
-                    # create empty template
-                    empty_arr = np.ones_like(lon)
-                    proj_da = xr.DataArray(
-                        empty_arr,
-                        coords=dict(
-                            longitude=(("x", "y"), lon), latitude=(("x", "y"), lat)
-                        ),
-                        dims=("x", "y"),
-                    )
+            # create empty template
+            proj_da = xr.DataArray(
+                np.ones_like(lon),
+                coords=dict(longitude=(("x", "y"), lon), latitude=(("x", "y"), lat)),
+                dims=("x", "y"),
+            )
 
-                    var_ds_list = []
+            date = datetime.strptime(str(snapshot)[:13], "%Y-%m-%d %H")
 
-                    for v in variable_list:
+            var_ds_list = []
+            for v in VARIABLE_LIST:
+                # load era5 data
+                era5_ds = load_era5_files(date, lon, v)
 
-                        date = datetime.strptime(date_str[:13], "%Y-%m-%d %H")
+                # interpolate
+                reproj_ds = era5_ds.interp(
+                    latitude=proj_da.latitude,
+                    longitude=proj_da.longitude,
+                    method="linear",
+                )
+                var_ds_list.append(reproj_ds)
 
-                        # load era5 data and merge Datasets
-                        era5_ds = load_era5_files(date, v, lon, lat)
+            # merge images and split the relative humidity values over pressure levels
+            big_ds = xr.merge(var_ds_list)
+            big_ds = big_ds.assign(
+                r650=big_ds.r.sel(level=650),
+                r750=big_ds.r.sel(level=750),
+                r850=big_ds.r.sel(level=850),
+            )
+            big_ds = big_ds.drop_vars(["r", "level"])
 
-                        # interpolate
-                        reproj_ds = era5_ds.interp(
-                            latitude=proj_da.latitude,
-                            longitude=proj_da.longitude,
-                            method="linear",
-                        )
-                        var_ds_list.append(reproj_ds)
+            # to zarr
+            arr = big_ds.to_array().values
+            arr = arr.transpose((1, 0, 2, 3))
 
-                    # merge images and split the relative humidity values over pressure levels
-                    big_ds = xr.merge(var_ds_list)
-                    big_ds = big_ds.assign(
-                        r650=big_ds.r.sel(level=650),
-                        r750=big_ds.r.sel(level=750),
-                        r850=big_ds.r.sel(level=850),
-                    )
-                    big_ds = big_ds.drop("r")
-                    big_ds = big_ds.drop("level")
+            # save zarr on GCP
+            save_zarr(fs.get_mapper, event_id, arr, storage_path)
 
-                    # to zarr
-                    arr = big_ds.to_array().values
-                    arr = arr.transpose((1, 0, 2, 3))
+        except Exception as e:
+            print(f"{event_id}: error: {e!r}")
+            fail_list.append(event_id)
 
-                    # save zarr on GCP
-                    save_zarr(event_id, arr, storage_path)
-        except:
-            print("error")
+    print(f"{len(fail_list)} events failed: {fail_list}")
+    return fail_list
+
+
+if __name__ == "__main__":
+    main()
