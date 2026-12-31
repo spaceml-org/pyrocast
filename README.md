@@ -4,12 +4,19 @@
 
 ## Introduction
 
-Pyrocast is a end-to-end machine learning pipeline for the prediction of extreme and dangerous wildfires. More specifically the code in this repository allows you to find, forecast and understand the causal drivers of pyrocumolonimbus clouds, precursors the most large and unpredictable wildfires. The pipeline includes:
+Pyrocast is an end-to-end machine learning pipeline for the prediction of extreme and dangerous wildfires. More specifically the code in this repository allows you to find, forecast and understand the causal drivers of pyrocumulonimbus (pyroCb) clouds, precursors of the largest and most unpredictable wildfires. The pipeline includes:
 
 * `loaders` to download and format the data
-* `nrl_algorithm` to find pyrocumolonimbus clouds and label the data
-* `models` to forecast the pyrocumolonimbus clouds
-* `icp` to understand the causal drivers of the pyrocumolonimbus clouds
+* `nrl_algorithm` to find pyrocumulonimbus clouds and label the data
+* `models` to forecast the pyrocumulonimbus clouds, as in Tazi et al. (2022)
+* `icp` to understand the causal drivers of the pyrocumulonimbus clouds, as in Díaz Salas-Porras et al. (2022)
+
+The pipeline is discussed in more details across two papers:
+
+* Tazi, K., Díaz Salas-Porras, E., Braude, A., Okoh, D., Lamb, K. D., Watson-Parris, D., Harder, P., & Meinert, N. (2022). Pyrocast: a Machine Learning Pipeline to Forecast Pyrocumulonimbus (PyroCb) Clouds. *Tackling Climate Change with Machine Learning: workshop at NeurIPS 2022*. https://doi.org/10.48550/arXiv.2211.13052
+* Díaz Salas-Porras, E., Tazi, K., Braude, A., Okoh, D., Lamb, K. D., Watson-Parris, D., Harder, P., & Meinert, N. (2022). Identifying the Causes of Pyrocumulonimbus (PyroCb). *NeurIPS 2022 Workshop on Causal Machine Learning for Real-World Impact*. https://doi.org/10.48550/arXiv.2211.08883
+
+If you use this code, please cite Tazi et al. (2022) (see [`CITATION.cff`](CITATION.cff)). [Papers](#papers) describes how to reproduce their results.
 
 ## Data
 
